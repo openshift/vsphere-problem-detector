@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	ocpv1 "github.com/openshift/api/config/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
@@ -521,4 +522,114 @@ func TestComponentScopedDatastorePermissions(t *testing.T) {
 			assert.Regexp(t, "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read", err)
 		}
 	}
+}
+
+// TestComponentScopedHostGroupPermissions validates that a HostGroup failure
+// domain requires the machine management account to reconfigure the compute
+// cluster, whether or not a custom resource pool is used.
+func TestComponentScopedHostGroupPermissions(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithFailureDomain(func(infra *ocpv1.Infrastructure) {
+			infra.Spec.PlatformSpec.VSphere.FailureDomains[0].ZoneAffinity = &ocpv1.VSphereFailureDomainZoneAffinity{
+				Type: ocpv1.HostGroupFailureDomainZone,
+			}
+		}),
+	}
+
+	simctx, cleanup, err := SetupSimulator(kubeClient, testlib.DefaultModel)
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	vCenter := simctx.VCenters["dc0"]
+	finder := find.NewFinder(vCenter.VMClient)
+	const machineManagementUser = "machine-management@vsphere.local"
+
+	// Mirror what the installer does for HostGroup failure domains: the machine
+	// management cluster matrix gains Host.Inventory.EditCluster.
+	machineMatrix := make(map[permissionGroup][]string, len(componentPermissions[AccountMachineManagement]))
+	for group, privileges := range componentPermissions[AccountMachineManagement] {
+		machineMatrix[group] = append([]string(nil), privileges...)
+	}
+	machineMatrix[permissionCluster] = append(machineMatrix[permissionCluster], vmGroupReconfigurationPrivilege)
+
+	detectorAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, vCenter.Username, componentPermissions[AccountVSphereProblemDetector], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build detector auth manager: %v", err)
+	}
+	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, "storage@vsphere.local", componentPermissions[AccountStorage], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build storage auth manager: %v", err)
+	}
+	vCenter.AuthManager = detectorAuth
+	simctx.CredentialMode = CredentialModeComponentScoped
+	simctx.VCenters["dc0"].ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+		AccountStorage: {Username: "storage@vsphere.local", AuthManager: storageAuth},
+	}
+
+	t.Run("EditCluster present", func(t *testing.T) {
+		machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, machineMatrix, nil, nil)
+		if err != nil {
+			t.Fatalf("failed to build machine auth manager: %v", err)
+		}
+		vCenter.ComponentCredentials[AccountMachineManagement] = &ComponentAccountCredentials{
+			Username:    machineManagementUser,
+			AuthManager: machineAuth,
+		}
+		assert.NoError(t, CheckAccountPermissions(simctx))
+	})
+
+	t.Run("EditCluster missing", func(t *testing.T) {
+		override := permissionCluster
+		machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, machineMatrix, &override, nil)
+		if err != nil {
+			t.Fatalf("failed to build machine auth manager: %v", err)
+		}
+		vCenter.ComponentCredentials[AccountMachineManagement] = &ComponentAccountCredentials{
+			Username:    machineManagementUser,
+			AuthManager: machineAuth,
+		}
+		err = CheckAccountPermissions(simctx)
+		assert.Regexp(t, "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: Host.Inventory.EditCluster", err)
+	})
+
+	// A custom resource pool moves the placement privileges to the pool, but a
+	// HostGroup failure domain still requires the cluster reconfiguration.
+	t.Run("custom resource pool still requires EditCluster", func(t *testing.T) {
+		simctx.PlatformSpec.FailureDomains[0].Topology.ResourcePool = "/DC0/host/DC0_C0/Resources"
+		defer func() {
+			simctx.PlatformSpec.FailureDomains[0].Topology.ResourcePool = ""
+		}()
+
+		for _, test := range []struct {
+			name      string
+			override  *permissionGroup
+			expectErr bool
+		}{
+			{name: "EditCluster present"},
+			{name: "EditCluster missing", override: &permissionCluster, expectErr: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, machineMatrix, test.override, nil)
+				if err != nil {
+					t.Fatalf("failed to build machine auth manager: %v", err)
+				}
+				vCenter.ComponentCredentials[AccountMachineManagement] = &ComponentAccountCredentials{
+					Username:    machineManagementUser,
+					AuthManager: machineAuth,
+				}
+				err = CheckAccountPermissions(simctx)
+				if test.expectErr {
+					assert.Regexp(t, "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0 VM group reconfiguration: Host.Inventory.EditCluster", err)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	})
 }

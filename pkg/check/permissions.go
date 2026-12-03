@@ -292,7 +292,13 @@ func accountAccess(vCenter *VCenter, account ComponentAccount) (string, AuthMana
 // privileges of group on mo. Failures name the account, the vCenter and the
 // object so that the finding is attributed to the owning component.
 func checkComponentPrivileges(ctx *CheckContext, vCenter *VCenter, account ComponentAccount, mo types.ManagedObjectReference, group permissionGroup, object string) error {
-	required := componentPermissions[account][group]
+	return checkAccountPrivileges(ctx, vCenter, account, mo, componentPermissions[account][group], object)
+}
+
+// checkAccountPrivileges validates that the component account holds required on
+// mo. It is used for groups whose privilege list depends on the topology, such
+// as Host.Inventory.EditCluster for HostGroup failure domains.
+func checkAccountPrivileges(ctx *CheckContext, vCenter *VCenter, account ComponentAccount, mo types.ManagedObjectReference, required []string, object string) error {
 	if len(required) == 0 {
 		return nil
 	}
@@ -304,6 +310,19 @@ func checkComponentPrivileges(ctx *CheckContext, vCenter *VCenter, account Compo
 		return fmt.Errorf("%s account on vCenter %s: missing privileges for %s: %s", account, vCenter.VCenterName, object, err.Error())
 	}
 	return nil
+}
+
+// vmGroupReconfigurationPrivilege is required on the compute cluster of a
+// HostGroup failure domain: the machine management account reconfigures the
+// cluster to create and update the VM groups that implement the zone. It is
+// conditional, like the installer's componentPermissionMatrix extension, and is
+// checked separately because the privilege list depends on the failure domain.
+const vmGroupReconfigurationPrivilege = "Host.Inventory.EditCluster"
+
+// isHostGroupFailureDomain reports whether the failure domain uses the HostGroup
+// zone type.
+func isHostGroupFailureDomain(fd ocpv1.VSpherePlatformFailureDomainSpec) bool {
+	return fd.ZoneAffinity != nil && fd.ZoneAffinity.Type == ocpv1.HostGroupFailureDomainZone
 }
 
 func comparePrivileges(ctx context.Context, username string, mo types.ManagedObjectReference, authManager AuthManager, required []string) error {
@@ -578,10 +597,23 @@ func checkMachineManagementPermissions(ctx *CheckContext, vCenter *VCenter, fd o
 		}
 	}
 
-	// A custom resource pool moves the placement privileges to the pool.
-	if objects.cluster != nil && fd.Topology.ResourcePool == "" {
-		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.cluster.Reference(), permissionCluster, fmt.Sprintf("compute cluster %s", fd.Topology.ComputeCluster)); err != nil {
-			errs = append(errs, err)
+	// A custom resource pool moves the placement privileges to the pool; a
+	// HostGroup failure domain still reconfigures the cluster to manage its VM
+	// groups.
+	hostGroup := isHostGroupFailureDomain(fd)
+	if objects.cluster != nil {
+		if fd.Topology.ResourcePool == "" {
+			required := append([]string(nil), componentPermissions[AccountMachineManagement][permissionCluster]...)
+			if hostGroup {
+				required = append(required, vmGroupReconfigurationPrivilege)
+			}
+			if err := checkAccountPrivileges(ctx, vCenter, AccountMachineManagement, objects.cluster.Reference(), required, fmt.Sprintf("compute cluster %s", fd.Topology.ComputeCluster)); err != nil {
+				errs = append(errs, err)
+			}
+		} else if hostGroup {
+			if err := checkAccountPrivileges(ctx, vCenter, AccountMachineManagement, objects.cluster.Reference(), []string{vmGroupReconfigurationPrivilege}, fmt.Sprintf("compute cluster %s VM group reconfiguration", fd.Topology.ComputeCluster)); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 

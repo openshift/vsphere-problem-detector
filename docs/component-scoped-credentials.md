@@ -77,3 +77,9 @@ When the installer matrix changes, update `componentPermissions` in
 scopes as the installer: the vCenter root folder, the datacenter or the
 pre-existing VM folder, the datastore, the compute cluster, the resource pool
 and the storage folder.
+
+HostGroup failure domains additionally require `Host.Inventory.EditCluster` on
+the compute cluster for the `machineManagement` account, because that account
+reconfigures the cluster to create and update the VM groups that implement the
+zone. The privilege is checked whether or not the failure domain uses a custom
+resource pool, mirroring the installer's conditional matrix extension.
