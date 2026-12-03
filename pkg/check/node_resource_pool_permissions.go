@@ -46,7 +46,7 @@ func (c *CheckResourcePoolPermissions) checkResourcePoolPrivileges(ctx *CheckCon
 		return nil
 	}
 
-	if err := comparePrivileges(ctx.Context, vCenter.Username, resourcePool.Reference(), vCenter.AuthManager, permissions[permissionCluster]); err != nil {
+	if err := comparePrivileges(ctx.Context, vCenter.Username, resourcePool.Reference(), vCenter.AuthManager, permissions[permissionResourcePool]); err != nil {
 		return fmt.Errorf("missing privileges for resource pool %s: %s", resourcePoolPath, err.Error())
 	}
 
