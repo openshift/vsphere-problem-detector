@@ -311,7 +311,9 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 
 		user, err := session.NewManager(client.Client).UserSession(ctx)
 		if err != nil {
-			_ = client.Logout(ctx)
+			if logoutErr := client.Logout(ctx); logoutErr != nil {
+				log.Logf("Failed to logout %s account after user session error: %v", account, logoutErr)
+			}
 			accounts[account] = &check.ComponentAccountCredentials{
 				Err: fmt.Errorf("failed to get %s user session: %v", account, err),
 			}
@@ -593,7 +595,9 @@ func newClient(ctx context.Context, cfg *vspherecfg.VirtualCenterConfig, usernam
 	defer cancel()
 	restClient := rest.NewClient(client.Client)
 	if err := restClient.Login(tctx, url.UserPassword(username, password)); err != nil {
-		client.Logout(context.TODO())
+		if logoutErr := client.Logout(context.TODO()); logoutErr != nil {
+			log.Logf("Failed to logout after REST login failure: %v", logoutErr)
+		}
 		return nil, nil, fmt.Errorf("unable to login to vCenter REST API: %w", err)
 	}
 

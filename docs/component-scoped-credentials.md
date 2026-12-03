@@ -81,6 +81,12 @@ scopes as the installer: the vCenter root folder, the datacenter or the
 pre-existing VM folder, the datastore, the compute cluster, the resource pool
 and the storage folder.
 
+When a failure domain has no pre-existing VM folder, the installer creates the
+folder and the storage account's disk privileges (`VirtualMachine.Config.AddExistingDisk`,
+`VirtualMachine.Config.AddRemoveDevice`) are granted on the datacenter with
+propagation. In that case the detector validates those privileges on the
+datacenter instead of the folder.
+
 HostGroup failure domains additionally require `Host.Inventory.EditCluster` on
 the compute cluster for the `machineManagement` account, because that account
 reconfigures the cluster to create and update the VM groups that implement the

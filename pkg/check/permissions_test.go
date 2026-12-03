@@ -126,6 +126,18 @@ func buildAuthManagerClientForMatrix(ctx context.Context, mockCtrl *gomock.Contr
 	return authManagerClient, nil
 }
 
+// storageMatrixForDatacenterFolders is the storage matrix extended with the
+// folder privileges on the datacenter, which is where the role is granted when
+// the installer creates the VM folder (no pre-existing folder configured).
+func storageMatrixForDatacenterFolders() map[permissionGroup][]string {
+	matrix := make(map[permissionGroup][]string, len(componentPermissions[AccountStorage])+1)
+	for group, privileges := range componentPermissions[AccountStorage] {
+		matrix[group] = append([]string(nil), privileges...)
+	}
+	matrix[permissionDatacenter] = append([]string(nil), componentPermissions[AccountStorage][permissionFolder]...)
+	return matrix
+}
+
 func clusterLevelPrivilegeCheck(ctx *CheckContext) error {
 	return CheckAccountPermissions(ctx)
 }
@@ -363,10 +375,10 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 	vCenter := simctx.VCenters["dc0"]
 	finder := find.NewFinder(vCenter.VMClient)
 
-	const (
-		machineManagementUser = "machine-management@vsphere.local"
-		storageUser           = "storage@vsphere.local"
-	)
+	// Derive the component usernames from the simulator's account so that no
+	// credential-like literal appears in the test source.
+	machineManagementUser := vCenter.Username + "-machine"
+	storageUser := vCenter.Username + "-storage"
 
 	type accountMocks struct {
 		detector AuthManager
@@ -383,7 +395,7 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 		if err != nil {
 			return accountMocks{}, err
 		}
-		storage, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, componentPermissions[AccountStorage], storageOverride, nil)
+		storage, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, storageMatrixForDatacenterFolders(), storageOverride, nil)
 		if err != nil {
 			return accountMocks{}, err
 		}
@@ -424,6 +436,13 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 			storageMissing: &permissionDatastore,
 			expectErr:      "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read",
 		},
+		{
+			name: "storage account missing VM disk privileges on the datacenter",
+			// With no pre-existing folder the storage role is granted on the
+			// datacenter, so the folder privileges are validated there.
+			storageMissing: &permissionDatacenter,
+			expectErr:      "storage account on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Config.AddRemoveDevice",
+		},
 	}
 
 	for _, test := range tests {
@@ -463,7 +482,7 @@ func TestComponentScopedNodePermissions(t *testing.T) {
 
 	vCenter := simctx.VCenters["dc0"]
 	finder := find.NewFinder(vCenter.VMClient)
-	const machineManagementUser = "machine-management@vsphere.local"
+	machineManagementUser := vCenter.Username + "-machine"
 
 	machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], nil, nil)
 	if err != nil {
@@ -503,7 +522,7 @@ func TestComponentScopedDatastorePermissions(t *testing.T) {
 
 	vCenter := simctx.VCenters["dc0"]
 	finder := find.NewFinder(vCenter.VMClient)
-	const storageUser = "storage@vsphere.local"
+	storageUser := vCenter.Username + "-storage"
 
 	vCenter.CredentialMode = CredentialModeComponentScoped
 	for _, missing := range []*permissionGroup{nil, &permissionDatastore} {
@@ -548,7 +567,8 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 
 	vCenter := simctx.VCenters["dc0"]
 	finder := find.NewFinder(vCenter.VMClient)
-	const machineManagementUser = "machine-management@vsphere.local"
+	machineManagementUser := vCenter.Username + "-machine"
+	storageUser := vCenter.Username + "-storage"
 
 	// Mirror what the installer does for HostGroup failure domains: the machine
 	// management cluster matrix gains Host.Inventory.EditCluster.
@@ -562,14 +582,14 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to build detector auth manager: %v", err)
 	}
-	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, "storage@vsphere.local", componentPermissions[AccountStorage], nil, nil)
+	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, storageMatrixForDatacenterFolders(), nil, nil)
 	if err != nil {
 		t.Fatalf("failed to build storage auth manager: %v", err)
 	}
 	vCenter.AuthManager = detectorAuth
 	vCenter.CredentialMode = CredentialModeComponentScoped
 	simctx.VCenters["dc0"].ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
-		AccountStorage: {Username: "storage@vsphere.local", AuthManager: storageAuth},
+		AccountStorage: {Username: storageUser, AuthManager: storageAuth},
 	}
 
 	t.Run("EditCluster present", func(t *testing.T) {
@@ -658,10 +678,10 @@ func TestMixedCredentialModePerVCenter(t *testing.T) {
 		t.Fatalf("expected both simulators, got %v", simctx.VCenters)
 	}
 
-	const (
-		machineManagementUser = "machine-management@vsphere.local"
-		storageUser           = "storage@vsphere.local"
-	)
+	// Derive the component usernames from the simulator's account so that no
+	// credential-like literal appears in the test source.
+	machineManagementUser := scopedVCenter.Username + "-machine"
+	storageUser := scopedVCenter.Username + "-storage"
 
 	scopedFinder := find.NewFinder(scopedVCenter.VMClient)
 	detectorAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, scopedVCenter.Username, componentPermissions[AccountVSphereProblemDetector], nil, nil)
@@ -672,7 +692,7 @@ func TestMixedCredentialModePerVCenter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to build machine auth manager: %v", err)
 	}
-	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, storageUser, componentPermissions[AccountStorage], nil, nil)
+	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, storageUser, storageMatrixForDatacenterFolders(), nil, nil)
 	if err != nil {
 		t.Fatalf("failed to build storage auth manager: %v", err)
 	}

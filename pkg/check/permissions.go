@@ -489,7 +489,7 @@ func checkComponentScopedFailureDomain(ctx *CheckContext, vCenter *VCenter, fd o
 	errs = append(errs,
 		checkDetectorAccountPermissions(ctx, vCenter, fd, objects),
 		checkMachineManagementPermissions(ctx, vCenter, fd, matchingDC, objects),
-		checkStoragePermissions(ctx, vCenter, fd, objects),
+		checkStoragePermissions(ctx, vCenter, fd, matchingDC, objects),
 	)
 
 	return joinErrList(errs)
@@ -630,7 +630,7 @@ func checkMachineManagementPermissions(ctx *CheckContext, vCenter *VCenter, fd o
 }
 
 // checkStoragePermissions validates the privileges used by the storage account.
-func checkStoragePermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, objects failureDomainObjects) error {
+func checkStoragePermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, matchingDC *object.Datacenter, objects failureDomainObjects) error {
 	// Report an unavailable account once instead of for every object.
 	if _, _, err := accountAccess(vCenter, AccountStorage); err != nil {
 		return err
@@ -655,10 +655,18 @@ func checkStoragePermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSphe
 		}
 	}
 
-	// The storage account's VM privileges only apply to pre-existing folders;
-	// otherwise the role is granted on the datacenter and propagates.
-	if fd.Topology.Folder != "" && objects.folder != nil {
-		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.folder.Reference(), permissionFolder, fmt.Sprintf("folder %s", fd.Topology.Folder)); err != nil {
+	// The storage account needs the VM disk privileges on the node VMs. When a
+	// pre-existing folder is configured the role lives there; otherwise the
+	// installer creates the folder and the role is granted on the datacenter
+	// with propagation.
+	if fd.Topology.Folder != "" {
+		if objects.folder != nil {
+			if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.folder.Reference(), permissionFolder, fmt.Sprintf("folder %s", fd.Topology.Folder)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, matchingDC.Reference(), permissionFolder, fmt.Sprintf("datacenter %s", fd.Topology.Datacenter)); err != nil {
 			errs = append(errs, err)
 		}
 	}
