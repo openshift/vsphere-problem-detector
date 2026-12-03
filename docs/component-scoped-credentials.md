@@ -1,0 +1,79 @@
+# Component-scoped vSphere credentials and permission checks
+
+The vSphere Problem Detector validates vCenter privileges so that a cluster
+does not silently lose access to the operations it performs. It supports the two
+credential models delivered by the installer:
+
+- **Global** (`platform.vsphere.credentialType: global`, the default): every
+  component uses the same vCenter account.
+- **Component-scoped** (`platform.vsphere.credentialType: component-scoped`): the
+  installer delivers a dedicated, least-privilege account to each component.
+
+A cluster with component-scoped credentials must not be validated against the
+combined installer matrix: the detector does not need, and must not have, the
+provisioning or storage-account privileges. Validating the detector's own
+restricted session against that matrix produced permanent, false permission
+warnings.
+
+## How the credential mode is detected
+
+The `Infrastructure` resource does not carry `credentialType` (it is an
+install-config-only field). The detector therefore infers the mode from the
+credential Secrets:
+
+| Account | Secret |
+| --- | --- |
+| vSphere Problem Detector (the detector's own account) | `openshift-cluster-storage-operator/vsphere-cloud-credentials` |
+| `machineManagement` | `openshift-machine-api/vsphere-cloud-credentials` |
+| `storage` | `openshift-cluster-csi-drivers/vmware-vsphere-cloud-credentials` |
+
+With global credentials the Cloud Credential Operator copies the same account
+into every component Secret, so the usernames are equal. Component-scoped
+clusters deliver a distinct username per Secret.
+
+- If no component Secret exists (pre-Tech-Preview clusters, UPI clusters without
+  the component Secrets) or every component Secret holds the detector's own
+  account, the detector keeps the legacy global behavior.
+- If a component Secret holds a different account, the cluster is treated as
+  component-scoped and each account is validated separately.
+
+A component Secret that is present but cannot be authenticated is reported as a
+failure of the check that owns that account; it does not abort the remaining
+checks.
+
+## Which account each check validates
+
+| Check | Account validated |
+| --- | --- |
+| `CheckAccountPermissions` (detector self-check) | `vsphereProblemDetector` |
+| `CheckAccountPermissions` (machine management topology) | `machineManagement` |
+| `CheckAccountPermissions` (storage topology) | `storage` |
+| `CheckComputeClusterPermissions` (node check) | `machineManagement` |
+| `CheckResourcePoolPermissions` (node check) | `machineManagement` |
+| `CheckDefaultDatastore`, `CheckStorageClasses` (datastore privilege checks) | `storage` |
+| All other diagnostics (`CheckTaskPermissions`, `CheckFolderPermissions`, `CheckZoneTags`, `CheckHostGroups`, `CheckInfraConfig`, `CheckDatacenterConsistency`, …) | `vsphereProblemDetector` |
+
+In global mode all of the above continue to use the detector's account and the
+combined privilege matrix, exactly as before.
+
+Failures are attributed to the account, the vCenter and the object, for example:
+
+```
+machineManagement account on vCenter vc.example.com: missing privileges for compute cluster /DC0/host/DC0_C0: Resource.AssignVMToPool
+storage account on vCenter vc.example.com: missing privileges for datastore LocalDS_0: Datastore.FileManagement
+```
+
+## Privilege matrices
+
+The matrices are mirrored from the installer, which is the source of truth and
+validates them at install time:
+
+- `openshift/installer/pkg/asset/installconfig/vsphere/permissions.go`
+  (`componentPermissions`)
+- `openshift/installer/docs/user/vsphere/component-privileges.md`
+
+When the installer matrix changes, update `componentPermissions` in
+`pkg/check/permissions.go` as well. The detector validates the same object
+scopes as the installer: the vCenter root folder, the datacenter or the
+pre-existing VM folder, the datastore, the compute cluster, the resource pool
+and the storage folder.

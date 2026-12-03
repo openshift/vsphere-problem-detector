@@ -54,8 +54,16 @@ func buildPermissionGroup(authManagerMock *mock.MockAuthManager,
 }
 
 func buildAuthManagerClient(ctx context.Context, mockCtrl *gomock.Controller, finder *find.Finder, username string, overrideGroup *permissionGroup, folders []string) (AuthManager, error) {
+	return buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, username, permissions, overrideGroup, folders)
+}
+
+// buildAuthManagerClientForMatrix builds a mock AuthManager that grants the
+// privileges of matrix to username on every matching vSphere object. When
+// overrideGroup is set, the last privilege of that group is omitted, which lets
+// tests simulate a missing privilege.
+func buildAuthManagerClientForMatrix(ctx context.Context, mockCtrl *gomock.Controller, finder *find.Finder, username string, matrix map[permissionGroup][]string, overrideGroup *permissionGroup, folders []string) (AuthManager, error) {
 	authManagerClient := mock.NewMockAuthManager(mockCtrl)
-	for groupName, group := range permissions {
+	for groupName, group := range matrix {
 		switch groupName {
 		case permissionVcenter:
 			vcenter, err := finder.Folder(ctx, "/")
@@ -329,5 +337,188 @@ func TestPermissionValidate(t *testing.T) {
 				assert.Regexp(t, test.expectErr, err)
 			}
 		})
+	}
+}
+
+// TestComponentScopedPermissionValidate validates that each check uses the
+// account that owns the operation: the detector's own account for its
+// read-only diagnostics, the machine management account for VM placement and
+// the storage account for datastore operations.
+func TestComponentScopedPermissionValidate(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithFailureDomain(),
+	}
+
+	simctx, cleanup, err := SetupSimulator(kubeClient, testlib.DefaultModel)
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	vCenter := simctx.VCenters["dc0"]
+	finder := find.NewFinder(vCenter.VMClient)
+
+	const (
+		machineManagementUser = "machine-management@vsphere.local"
+		storageUser           = "storage@vsphere.local"
+	)
+
+	type accountMocks struct {
+		detector AuthManager
+		machine  AuthManager
+		storage  AuthManager
+	}
+
+	buildMocks := func(detectorOverride, machineOverride, storageOverride *permissionGroup) (accountMocks, error) {
+		detector, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, vCenter.Username, componentPermissions[AccountVSphereProblemDetector], detectorOverride, nil)
+		if err != nil {
+			return accountMocks{}, err
+		}
+		machine, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], machineOverride, nil)
+		if err != nil {
+			return accountMocks{}, err
+		}
+		storage, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, componentPermissions[AccountStorage], storageOverride, nil)
+		if err != nil {
+			return accountMocks{}, err
+		}
+		return accountMocks{detector: detector, machine: machine, storage: storage}, nil
+	}
+
+	setAccounts := func(mocks accountMocks) {
+		vCenter.AuthManager = mocks.detector
+		vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+			AccountMachineManagement: {Username: machineManagementUser, AuthManager: mocks.machine},
+			AccountStorage:           {Username: storageUser, AuthManager: mocks.storage},
+		}
+		simctx.CredentialMode = CredentialModeComponentScoped
+	}
+
+	tests := []struct {
+		name            string
+		expectErr       string
+		detectorMissing *permissionGroup
+		machineMissing  *permissionGroup
+		storageMissing  *permissionGroup
+	}{
+		{
+			name: "correctly scoped accounts pass",
+		},
+		{
+			name:            "detector account missing datastore browse",
+			detectorMissing: &permissionDatastore,
+			expectErr:       "vsphereProblemDetector account on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.Browse",
+		},
+		{
+			name:           "machine management account missing VM placement",
+			machineMissing: &permissionCluster,
+			expectErr:      "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: Resource.AssignVMToPool",
+		},
+		{
+			name:           "storage account missing datastore privileges",
+			storageMissing: &permissionDatastore,
+			expectErr:      "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mocks, err := buildMocks(test.detectorMissing, test.machineMissing, test.storageMissing)
+			if err != nil {
+				t.Fatalf("failed to build auth managers: %v", err)
+			}
+			setAccounts(mocks)
+
+			err = CheckAccountPermissions(simctx)
+			if test.expectErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.Regexp(t, test.expectErr, err)
+			}
+		})
+	}
+}
+
+// TestComponentScopedNodePermissions validates that the node-level placement
+// checks use the machine management account.
+func TestComponentScopedNodePermissions(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithFailureDomain(),
+	}
+
+	simctx, cleanup, err := SetupSimulator(kubeClient, testlib.DefaultModel)
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	vCenter := simctx.VCenters["dc0"]
+	finder := find.NewFinder(vCenter.VMClient)
+	const machineManagementUser = "machine-management@vsphere.local"
+
+	machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build auth manager: %v", err)
+	}
+	vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+		AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
+	}
+	simctx.CredentialMode = CredentialModeComponentScoped
+
+	// A custom resource pool triggers the resource pool check instead of the
+	// compute cluster check.
+	resourcePoolPath := simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath
+	simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = ""
+	assert.NoError(t, vmLevelPrivilegeCheck(simctx))
+
+	simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = resourcePoolPath
+	assert.NoError(t, vmLevelPrivilegeCheck(simctx))
+}
+
+// TestComponentScopedDatastorePermissions validates that the datastore checks
+// use the storage account in component-scoped mode.
+func TestComponentScopedDatastorePermissions(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithFailureDomain(),
+	}
+
+	simctx, cleanup, err := SetupSimulator(kubeClient, testlib.DefaultModel)
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	vCenter := simctx.VCenters["dc0"]
+	finder := find.NewFinder(vCenter.VMClient)
+	const storageUser = "storage@vsphere.local"
+
+	simctx.CredentialMode = CredentialModeComponentScoped
+	for _, missing := range []*permissionGroup{nil, &permissionDatastore} {
+		storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, componentPermissions[AccountStorage], missing, nil)
+		if err != nil {
+			t.Fatalf("failed to build auth manager: %v", err)
+		}
+		vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+			AccountStorage: {Username: storageUser, AuthManager: storageAuth},
+		}
+
+		err = CheckDefaultDatastore(simctx)
+		if missing == nil {
+			assert.NoError(t, err)
+		} else {
+			assert.Regexp(t, "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read", err)
+		}
 	}
 }

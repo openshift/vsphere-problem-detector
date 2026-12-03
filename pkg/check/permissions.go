@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 
+	ocpv1 "github.com/openshift/api/config/v1"
 	"github.com/openshift/vsphere-problem-detector/pkg/log"
 	"github.com/pkg/errors"
+	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/types"
 )
 
@@ -24,6 +27,45 @@ func formatPath(rootObject string) string {
 // AuthManager defines an interface to an implementation of the AuthorizationManager to facilitate mocking
 type AuthManager interface {
 	FetchUserPrivilegeOnEntities(ctx context.Context, entities []types.ManagedObjectReference, userName string) ([]types.UserPrivilegeResult, error)
+}
+
+// CredentialMode describes how vCenter credentials are delivered to the
+// components of the cluster.
+type CredentialMode string
+
+const (
+	// CredentialModeGlobal uses a single vCenter account for every component.
+	CredentialModeGlobal CredentialMode = "global"
+	// CredentialModeComponentScoped delivers a dedicated least-privilege
+	// vCenter account to each component.
+	CredentialModeComponentScoped CredentialMode = "component-scoped"
+)
+
+// ComponentAccount identifies an in-cluster vSphere consumer that can have its
+// own vCenter account when the cluster uses component-scoped credentials.
+type ComponentAccount string
+
+const (
+	// AccountMachineManagement is used by the Machine API, CAPV and the Machine
+	// Config Operator to provision and manage VMs.
+	AccountMachineManagement ComponentAccount = "machineManagement"
+	// AccountStorage is used by the vSphere CSI driver for storage operations.
+	AccountStorage ComponentAccount = "storage"
+	// AccountVSphereProblemDetector is the detector's own account. It only has
+	// read visibility and datastore browsing privileges.
+	AccountVSphereProblemDetector ComponentAccount = "vsphereProblemDetector"
+)
+
+// ComponentAccountCredentials is the resolved identity of a component account.
+type ComponentAccountCredentials struct {
+	Username    string
+	AuthManager AuthManager
+	// GovmomiClient is the session used to resolve the account. The operator
+	// logs it out when the checks finish.
+	GovmomiClient *govmomi.Client
+	// Err records a failure to connect with or resolve the account. When set,
+	// privilege checks report it instead of querying vCenter.
+	Err error
 }
 
 // permissionGroup is the group of permissions needed by cluster creation, operation, or teardown.
@@ -117,6 +159,153 @@ var permissions = map[permissionGroup][]string{
 	},
 }
 
+// componentPermissions mirrors the installer's component-scoped privilege
+// matrices, defined in openshift/installer pkg/asset/installconfig/vsphere/permissions.go
+// (componentPermissions). The installer is the source of truth and validates
+// these matrices at install time; keep the two definitions in sync.
+//
+// In global-credential clusters every component uses the combined `permissions`
+// matrix above. In component-scoped clusters each account is validated against
+// its own matrix so that a correctly scoped cluster does not report privileges
+// the detector itself must not hold.
+var componentPermissions = map[ComponentAccount]map[permissionGroup][]string{
+	// The detector only performs read-only diagnostics: it needs read
+	// visibility to discover inventory and browse datastores.
+	AccountVSphereProblemDetector: {
+		permissionVcenter: {
+			"System.Read",
+			"StorageProfile.View",
+		},
+		permissionDatastore: {
+			"Datastore.Browse",
+		},
+	},
+	// The machine management account provisions and manages VMs through the
+	// Machine API/CAPV and the Machine Config Operator boot image controller.
+	AccountMachineManagement: {
+		permissionVcenter: {
+			"InventoryService.Tagging.AttachTag",
+			"InventoryService.Tagging.CreateCategory",
+			"InventoryService.Tagging.CreateTag",
+			"InventoryService.Tagging.DeleteCategory",
+			"InventoryService.Tagging.DeleteTag",
+			"InventoryService.Tagging.EditCategory",
+			"InventoryService.Tagging.EditTag",
+			"Sessions.ValidateSession",
+			"StorageProfile.Update",
+			"StorageProfile.View",
+		},
+		permissionCluster: {
+			"Resource.AssignVMToPool",
+		},
+		permissionDatastore: {
+			"Datastore.AllocateSpace",
+			"Datastore.Browse",
+		},
+		permissionFolder: {
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.AddRemoveDevice",
+			"VirtualMachine.Config.AdvancedConfig",
+			"VirtualMachine.Config.Annotation",
+			"VirtualMachine.Config.CPUCount",
+			"VirtualMachine.Config.DiskExtend",
+			"VirtualMachine.Config.EditDevice",
+			"VirtualMachine.Config.Memory",
+			"VirtualMachine.Config.RemoveDisk",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Interact.PowerOff",
+			"VirtualMachine.Interact.PowerOn",
+			"VirtualMachine.Inventory.CreateFromExisting",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.Clone",
+			"VirtualMachine.Provisioning.DeployTemplate",
+		},
+		permissionDatacenter: {
+			"Resource.AssignVMToPool",
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.AddRemoveDevice",
+			"VirtualMachine.Config.AdvancedConfig",
+			"VirtualMachine.Config.Annotation",
+			"VirtualMachine.Config.CPUCount",
+			"VirtualMachine.Config.DiskExtend",
+			"VirtualMachine.Config.EditDevice",
+			"VirtualMachine.Config.Memory",
+			"VirtualMachine.Config.RemoveDisk",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Interact.PowerOff",
+			"VirtualMachine.Interact.PowerOn",
+			"VirtualMachine.Inventory.CreateFromExisting",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.Clone",
+			"VirtualMachine.Provisioning.DeployTemplate",
+		},
+		permissionResourcePool: {
+			"Resource.AssignVMToPool",
+			"VirtualMachine.Config.AddNewDisk",
+		},
+	},
+	// The storage account is used by the vSphere CSI driver.
+	AccountStorage: {
+		permissionVcenter: {
+			"Cns.Searchable",
+			"StorageProfile.View",
+		},
+		permissionDatastore: {
+			"Datastore.FileManagement",
+			"System.Read",
+		},
+		permissionCluster: {
+			"Host.Config.Storage",
+		},
+		permissionFolder: {
+			"VirtualMachine.Config.AddExistingDisk",
+			"VirtualMachine.Config.AddRemoveDevice",
+		},
+	},
+}
+
+func (ctx *CheckContext) componentScoped() bool {
+	return ctx.CredentialMode == CredentialModeComponentScoped
+}
+
+// accountAccess returns the username and AuthManager for an account. The
+// detector's own account is always available; the other accounts must have
+// been resolved by the operator from their component Secrets.
+func accountAccess(vCenter *VCenter, account ComponentAccount) (string, AuthManager, error) {
+	if account == AccountVSphereProblemDetector {
+		return vCenter.Username, vCenter.AuthManager, nil
+	}
+	creds := vCenter.ComponentCredentials[account]
+	if creds == nil {
+		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: credentials are not available", account, vCenter.VCenterName)
+	}
+	if creds.Err != nil {
+		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: %v", account, vCenter.VCenterName, creds.Err)
+	}
+	if creds.Username == "" || creds.AuthManager == nil {
+		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: credentials are not available", account, vCenter.VCenterName)
+	}
+	return creds.Username, creds.AuthManager, nil
+}
+
+// checkComponentPrivileges validates that the given component account holds the
+// privileges of group on mo. Failures name the account, the vCenter and the
+// object so that the finding is attributed to the owning component.
+func checkComponentPrivileges(ctx *CheckContext, vCenter *VCenter, account ComponentAccount, mo types.ManagedObjectReference, group permissionGroup, object string) error {
+	required := componentPermissions[account][group]
+	if len(required) == 0 {
+		return nil
+	}
+	username, authManager, err := accountAccess(vCenter, account)
+	if err != nil {
+		return err
+	}
+	if err := comparePrivileges(ctx.Context, username, mo, authManager, required); err != nil {
+		return fmt.Errorf("%s account on vCenter %s: missing privileges for %s: %s", account, vCenter.VCenterName, object, err.Error())
+	}
+	return nil
+}
+
 func comparePrivileges(ctx context.Context, username string, mo types.ManagedObjectReference, authManager AuthManager, required []string) error {
 	derived, err := authManager.FetchUserPrivilegeOnEntities(ctx, []types.ManagedObjectReference{mo}, username)
 	if err != nil {
@@ -172,6 +361,12 @@ func checkFolderPrivileges(ctx *CheckContext, vCenter *VCenter, folderPath strin
 }
 
 func checkDatastorePrivileges(ctx *CheckContext, vCenter *VCenter, dataStoreName string, dsRef types.ManagedObjectReference) error {
+	if ctx.componentScoped() {
+		// Datastore operations are owned by the storage account. Checking the
+		// detector's own account here would report the storage account's
+		// provisioning privileges as missing from the detector.
+		return checkComponentPrivileges(ctx, vCenter, AccountStorage, dsRef, permissionDatastore, fmt.Sprintf("datastore %s", dataStoreName))
+	}
 	if err := comparePrivileges(ctx.Context, vCenter.Username, dsRef, vCenter.AuthManager, permissions[permissionDatastore]); err != nil { //
 		return fmt.Errorf("missing privileges for datastore %s: %s", dataStoreName, err.Error())
 	}
@@ -189,7 +384,20 @@ func getFolderReference(ctx context.Context, path string, finder *find.Finder) (
 
 // CheckAccountPermissions will attempt to validate that the necessary credentials are held by the account performing the
 // installation. each group of privileges will be checked for missing privileges.
+//
+// With global credentials every component shares the detector's account and the
+// combined installer/operation matrix is validated against it. With
+// component-scoped credentials each account is validated against the matrix of
+// the component that owns it: the detector's own read-only account, the machine
+// management account and the storage account.
 func CheckAccountPermissions(ctx *CheckContext) error {
+	if ctx.componentScoped() {
+		return checkComponentScopedPermissions(ctx)
+	}
+	return checkGlobalPermissions(ctx)
+}
+
+func checkGlobalPermissions(ctx *CheckContext) error {
 	var errs []error
 
 	for _, fd := range ctx.PlatformSpec.FailureDomains {
@@ -237,4 +445,200 @@ func CheckAccountPermissions(ctx *CheckContext) error {
 		return join(errs)
 	}
 	return nil
+}
+
+func checkComponentScopedPermissions(ctx *CheckContext) error {
+	var errs []error
+
+	for _, fd := range ctx.PlatformSpec.FailureDomains {
+		vCenter := ctx.VCenters[fd.Server]
+		if vCenter == nil {
+			return fmt.Errorf("unable to check permissions.  vCenter %v not found", fd.Server)
+		}
+
+		matchingDC, err := getDatacenter(ctx, vCenter, fd.Topology.Datacenter)
+		if err != nil {
+			return err
+		}
+
+		objects, objectErrs := getFailureDomainObjects(ctx, vCenter, fd, matchingDC)
+		errs = append(errs, objectErrs...)
+
+		errs = append(errs, checkDetectorAccountPermissions(ctx, vCenter, fd, objects))
+		errs = append(errs, checkMachineManagementPermissions(ctx, vCenter, fd, matchingDC, objects))
+		errs = append(errs, checkStoragePermissions(ctx, vCenter, fd, objects))
+	}
+
+	return joinErrList(errs)
+}
+
+// failureDomainObjects are the vSphere objects a failure domain privilege check
+// needs. Missing objects are nil; the caller reports the lookup errors.
+type failureDomainObjects struct {
+	datastore    *object.Datastore
+	rootFolder   *object.Folder
+	folder       *object.Folder
+	cluster      *object.ClusterComputeResource
+	resourcePool *object.ResourcePool
+}
+
+func getFailureDomainObjects(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, matchingDC *object.Datacenter) (failureDomainObjects, []error) {
+	var objects failureDomainObjects
+	var errs []error
+
+	ds, err := getDataStoreByName(ctx, vCenter, fd.Topology.Datastore, matchingDC)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	objects.datastore = ds
+
+	finder := find.NewFinder(vCenter.VMClient)
+	finder.SetDatacenter(matchingDC)
+
+	rootFolder, err := finder.Folder(ctx.Context, "/")
+	if err != nil {
+		errs = append(errs, fmt.Errorf("unable to find root folder on vCenter %s: %v", vCenter.VCenterName, err))
+	}
+	objects.rootFolder = rootFolder
+
+	if fd.Topology.Folder != "" {
+		folder, err := finder.Folder(ctx.Context, fd.Topology.Folder)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to find folder %s on vCenter %s: %v", fd.Topology.Folder, vCenter.VCenterName, err))
+		}
+		objects.folder = folder
+	}
+
+	if fd.Topology.ComputeCluster != "" {
+		cluster, err := getClusterComputeResource(ctx, vCenter, fd.Topology.ComputeCluster, matchingDC)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to find compute cluster %s on vCenter %s: %v", fd.Topology.ComputeCluster, vCenter.VCenterName, err))
+		}
+		objects.cluster = cluster
+	}
+
+	if fd.Topology.ResourcePool != "" {
+		resourcePool, err := finder.ResourcePool(ctx.Context, fd.Topology.ResourcePool)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to find resource pool %s on vCenter %s: %v", fd.Topology.ResourcePool, vCenter.VCenterName, err))
+		}
+		objects.resourcePool = resourcePool
+	}
+
+	return objects, errs
+}
+
+// checkDetectorAccountPermissions validates the privileges the detector itself
+// uses to run its read-only diagnostics.
+func checkDetectorAccountPermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, objects failureDomainObjects) error {
+	var errs []error
+	if objects.rootFolder != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountVSphereProblemDetector, objects.rootFolder.Reference(), permissionVcenter, "vCenter root folder"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if objects.datastore != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountVSphereProblemDetector, objects.datastore.Reference(), permissionDatastore, fmt.Sprintf("datastore %s", fd.Topology.Datastore)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinErrList(errs)
+}
+
+// checkMachineManagementPermissions validates the privileges used to provision
+// and manage VMs with the machine management account.
+func checkMachineManagementPermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, matchingDC *object.Datacenter, objects failureDomainObjects) error {
+	// Report an unavailable account once instead of for every object.
+	if _, _, err := accountAccess(vCenter, AccountMachineManagement); err != nil {
+		return err
+	}
+
+	var errs []error
+	if objects.rootFolder != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.rootFolder.Reference(), permissionVcenter, "vCenter root folder"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if fd.Topology.Folder != "" {
+		if objects.folder != nil {
+			if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.folder.Reference(), permissionFolder, fmt.Sprintf("folder %s", fd.Topology.Folder)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, matchingDC.Reference(), permissionDatacenter, fmt.Sprintf("datacenter %s", fd.Topology.Datacenter)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.datastore != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.datastore.Reference(), permissionDatastore, fmt.Sprintf("datastore %s", fd.Topology.Datastore)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// A custom resource pool moves the placement privileges to the pool.
+	if objects.cluster != nil && fd.Topology.ResourcePool == "" {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.cluster.Reference(), permissionCluster, fmt.Sprintf("compute cluster %s", fd.Topology.ComputeCluster)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.resourcePool != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", fd.Topology.ResourcePool)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinErrList(errs)
+}
+
+// checkStoragePermissions validates the privileges used by the storage account.
+func checkStoragePermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, objects failureDomainObjects) error {
+	// Report an unavailable account once instead of for every object.
+	if _, _, err := accountAccess(vCenter, AccountStorage); err != nil {
+		return err
+	}
+
+	var errs []error
+	if objects.rootFolder != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.rootFolder.Reference(), permissionVcenter, "vCenter root folder"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.datastore != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.datastore.Reference(), permissionDatastore, fmt.Sprintf("datastore %s", fd.Topology.Datastore)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.cluster != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.cluster.Reference(), permissionCluster, fmt.Sprintf("compute cluster %s", fd.Topology.ComputeCluster)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// The storage account's VM privileges only apply to pre-existing folders;
+	// otherwise the role is granted on the datacenter and propagates.
+	if fd.Topology.Folder != "" && objects.folder != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountStorage, objects.folder.Reference(), permissionFolder, fmt.Sprintf("folder %s", fd.Topology.Folder)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinErrList(errs)
+}
+
+// joinErrList joins a list of errors, ignoring nils.
+func joinErrList(errs []error) error {
+	var nonNil []error
+	for _, err := range errs {
+		if err != nil {
+			nonNil = append(nonNil, err)
+		}
+	}
+	if len(nonNil) == 0 {
+		return nil
+	}
+	return join(nonNil)
 }

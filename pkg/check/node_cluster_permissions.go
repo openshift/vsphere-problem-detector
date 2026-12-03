@@ -44,6 +44,14 @@ func (c *CheckComputeClusterPermissions) checkComputeClusterPrivileges(ctx *Chec
 	}
 	c.computeClusters[cluster.Name] = cluster
 
+	if ctx.componentScoped() {
+		// VM placement is owned by the machine management account.
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, cluster.Reference(), permissionCluster, fmt.Sprintf("compute cluster %s", cluster.Name)); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	if err := comparePrivileges(ctx.Context, vCenter.Username, cluster.Reference(), vCenter.AuthManager, permissions[permissionCluster]); err != nil {
 		return fmt.Errorf("missing privileges for compute cluster %s: %s", cluster.Name, err.Error())
 	}

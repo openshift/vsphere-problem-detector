@@ -190,3 +190,96 @@ func setupCheckContext(kubeClient *testlib.FakeKubeClient) (*check.CheckContext,
 	}
 	return checkContext, cleanup, nil
 }
+
+func TestIsComponentScoped(t *testing.T) {
+	const own = "detector@vsphere.local"
+	tests := []struct {
+		name       string
+		components map[check.ComponentAccount]componentCredential
+		expected   bool
+	}{
+		{
+			name:       "no component secrets falls back to global",
+			components: map[check.ComponentAccount]componentCredential{},
+			expected:   false,
+		},
+		{
+			name: "same account in every secret is global",
+			components: map[check.ComponentAccount]componentCredential{
+				check.AccountMachineManagement: {username: "detector@vsphere.local"},
+				check.AccountStorage:           {username: "DETECTOR@vsphere.local"},
+			},
+			expected: false,
+		},
+		{
+			name: "a distinct account means component scoped",
+			components: map[check.ComponentAccount]componentCredential{
+				check.AccountMachineManagement: {username: "machine-management@vsphere.local"},
+				check.AccountStorage:           {username: own},
+			},
+			expected: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isComponentScoped(own, test.components); got != test.expected {
+				t.Errorf("isComponentScoped() = %t, expected %t", got, test.expected)
+			}
+		})
+	}
+}
+
+func TestGetComponentCredentials(t *testing.T) {
+	secret := &v1.Secret{}
+	secret.Name = machineAPICredentialsSecretName
+	secret.Namespace = machineAPINamespace
+	secret.Data = map[string][]byte{
+		"vc.example.com.username": []byte("machine-user"),
+		"vc.example.com.password": []byte("machine-pass"),
+	}
+
+	indexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+		k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+	})
+	if err := indexer.Add(secret); err != nil {
+		t.Fatalf("failed to add secret: %v", err)
+	}
+	lister := corelister.NewSecretLister(indexer)
+
+	checker := &vSphereChecker{
+		controller: &vSphereProblemDetectorController{
+			machineAPISecretLister: lister,
+			csiSecretLister:        lister,
+		},
+	}
+
+	t.Run("present component secret", func(t *testing.T) {
+		username, password, found, err := checker.getComponentCredentials(componentCredentialRefs[0], "vc.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !found || username != "machine-user" || password != "machine-pass" {
+			t.Errorf("got (%q, %q, %t), expected (machine-user, machine-pass, true)", username, password, found)
+		}
+	})
+
+	t.Run("missing component secret falls back", func(t *testing.T) {
+		_, _, found, err := checker.getComponentCredentials(componentCredentialRefs[1], "vc.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if found {
+			t.Error("expected missing CSI secret to be reported as not found")
+		}
+	})
+
+	t.Run("missing vCenter key is ignored", func(t *testing.T) {
+		_, _, found, err := checker.getComponentCredentials(componentCredentialRefs[0], "other.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if found {
+			t.Error("expected missing vCenter key to be reported as not found")
+		}
+	})
+}

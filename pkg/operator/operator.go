@@ -37,6 +37,8 @@ type vSphereProblemDetectorController struct {
 	kubeClient             kubernetes.Interface
 	infraLister            infralister.InfrastructureLister
 	secretLister           corelister.SecretLister
+	machineAPISecretLister corelister.SecretLister
+	csiSecretLister        corelister.SecretLister
 	nodeLister             corelister.NodeLister
 	pvLister               corelister.PersistentVolumeLister
 	scLister               storagelister.StorageClassLister
@@ -73,7 +75,14 @@ const (
 	controllerName             = "VSphereProblemDetectorController"
 	infrastructureName         = "cluster"
 	cloudCredentialsSecretName = "vsphere-cloud-credentials"
-	vSphereCSIDdriver          = "csi.vsphere.vmware.com"
+	// Component-scoped credentials are delivered in the namespaces of the
+	// components that own them. The detector reads them to validate each
+	// account against the privileges of the component it belongs to.
+	machineAPINamespace             = "openshift-machine-api"
+	machineAPICredentialsSecretName = "vsphere-cloud-credentials"
+	csiNamespace                    = "openshift-cluster-csi-drivers"
+	csiCredentialsSecretName        = "vmware-vsphere-cloud-credentials"
+	vSphereCSIDdriver               = "csi.vsphere.vmware.com"
 	// TODO: make it configurable?
 	parallelVSPhereCalls = 10
 	// Size of golang channel buffer
@@ -106,6 +115,8 @@ func NewVSphereProblemDetectorController(
 	clusterCSIDriverInformer clustercsidriverinformer.ClusterCSIDriverInformer) factory.Controller {
 
 	secretInformer := namespacedInformer.InformersFor(operatorNamespace).Core().V1().Secrets()
+	machineAPISecretInformer := namespacedInformer.InformersFor(machineAPINamespace).Core().V1().Secrets()
+	csiSecretInformer := namespacedInformer.InformersFor(csiNamespace).Core().V1().Secrets()
 	cloudConfigMapInformer := namespacedInformer.InformersFor(util.CloudConfigNamespace).Core().V1().ConfigMaps()
 	nodeInformer := namespacedInformer.InformersFor("").Core().V1().Nodes()
 	pvInformer := namespacedInformer.InformersFor("").Core().V1().PersistentVolumes()
@@ -117,6 +128,8 @@ func NewVSphereProblemDetectorController(
 		operatorClient:         operatorClient,
 		kubeClient:             kubeClient,
 		secretLister:           secretInformer.Lister(),
+		machineAPISecretLister: machineAPISecretInformer.Lister(),
+		csiSecretLister:        csiSecretInformer.Lister(),
 		nodeLister:             nodeInformer.Lister(),
 		pvLister:               pvInformer.Lister(),
 		scLister:               scInformer.Lister(),
@@ -136,6 +149,8 @@ func NewVSphereProblemDetectorController(
 	return factory.New().WithSync(c.sync).WithSyncDegradedOnError(operatorClient).WithInformers(
 		configInformer.Informer(),
 		secretInformer.Informer(),
+		machineAPISecretInformer.Informer(),
+		csiSecretInformer.Informer(),
 		nodeInformer.Informer(),
 		pvInformer.Informer(),
 		scInformer.Informer(),

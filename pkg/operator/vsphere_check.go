@@ -16,6 +16,8 @@ import (
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	corelister "k8s.io/client-go/listers/core/v1"
 	vspherecfg "k8s.io/cloud-provider-vsphere/pkg/common/config"
 	"k8s.io/klog/v2"
 
@@ -32,6 +34,22 @@ type vSphereCheckerInterface interface {
 
 type vSphereChecker struct {
 	controller *vSphereProblemDetectorController
+}
+
+// componentCredentialRef identifies the Secret that holds a component's
+// vCenter account when the cluster uses component-scoped credentials.
+type componentCredentialRef struct {
+	account    check.ComponentAccount
+	namespace  string
+	secretName string
+}
+
+// componentCredentialRefs lists the in-cluster components whose privileges the
+// detector validates with their own account. The detector's own account is
+// always read from its own Secret.
+var componentCredentialRefs = []componentCredentialRef{
+	{check.AccountMachineManagement, machineAPINamespace, machineAPICredentialsSecretName},
+	{check.AccountStorage, csiNamespace, csiCredentialsSecretName},
 }
 
 var _ vSphereCheckerInterface = &vSphereChecker{}
@@ -53,6 +71,14 @@ func (v *vSphereChecker) runChecks(ctx context.Context, clusterInfo *util.Cluste
 
 	defer func() {
 		for _, vCenter := range checkContext.VCenters {
+			for account, credentials := range vCenter.ComponentCredentials {
+				if credentials.GovmomiClient == nil {
+					continue
+				}
+				if err := credentials.GovmomiClient.Logout(ctx); err != nil {
+					log.Logf("Failed to logout %s account: %v", account, err)
+				}
+			}
 			if err := vCenter.GovmomiClient.Logout(ctx); err != nil {
 				log.Logf("Failed to logout: %v", err)
 			}
@@ -128,12 +154,45 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 		return nil, fmt.Errorf("failed to parse config: %s", err)
 	}
 
-	vCenters := make(map[string]*check.VCenter)
+	// Gather the detector's credentials and the component credentials before
+	// connecting. The credential mode is determined by whether the component
+	// Secrets hold accounts different from the detector's own: with global
+	// credentials the Cloud Credential Operator copies the same account into
+	// every component Secret.
+	credentialsByServer := make(map[string]*vcenterCredentials)
+	componentScoped := false
 	for _, vCenter := range cfg.Config.VirtualCenter {
-		username, password, err := c.getCredentials(vCenter.VCenterIP)
+		ownUsername, ownPassword, err := c.getCredentials(vCenter.VCenterIP)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get credentials to %s: %v", vCenter.VCenterIP, err)
 		}
+
+		vcCredentials := &vcenterCredentials{
+			username:   ownUsername,
+			password:   ownPassword,
+			components: make(map[check.ComponentAccount]componentCredential),
+		}
+		for _, ref := range componentCredentialRefs {
+			username, password, found, err := c.getComponentCredentials(ref, vCenter.VCenterIP)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get %s credentials to %s: %v", ref.account, vCenter.VCenterIP, err)
+			}
+			if !found {
+				continue
+			}
+			vcCredentials.components[ref.account] = componentCredential{username: username, password: password}
+			if isComponentScoped(ownUsername, vcCredentials.components) {
+				componentScoped = true
+			}
+		}
+		credentialsByServer[vCenter.VCenterIP] = vcCredentials
+	}
+
+	vCenters := make(map[string]*check.VCenter)
+	for _, vCenter := range cfg.Config.VirtualCenter {
+		vcCredentials := credentialsByServer[vCenter.VCenterIP]
+		username := vcCredentials.username
+		password := vcCredentials.password
 
 		vmClient, restClient, err := newClient(ctx, vCenter, username, password)
 		if err != nil {
@@ -177,16 +236,87 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 			Cache: cache.NewCheckCache(vmClient.Client),
 		}
 
+		if componentScoped {
+			vCenterInfo.ComponentCredentials = c.connectComponentAccounts(ctx, vCenter, vcCredentials)
+		}
+
 		vCenters[vCenterInfo.VCenterName] = &vCenterInfo
 	}
 
+	credentialMode := check.CredentialModeGlobal
+	if componentScoped {
+		credentialMode = check.CredentialModeComponentScoped
+		klog.V(2).Infof("Detected component-scoped vSphere credentials")
+	}
+
 	checkContext = &check.CheckContext{
-		Context:  ctx,
-		VMConfig: cfg,
-		VCenters: vCenters,
+		Context:        ctx,
+		VMConfig:       cfg,
+		VCenters:       vCenters,
+		CredentialMode: credentialMode,
 	}
 
 	return checkContext, nil
+}
+
+// vcenterCredentials holds the raw credentials read for one vCenter.
+type vcenterCredentials struct {
+	username   string
+	password   string
+	components map[check.ComponentAccount]componentCredential
+}
+
+type componentCredential struct {
+	username string
+	password string
+}
+
+// isComponentScoped reports whether the component Secrets hold an account
+// different from the detector's own. With global credentials the Cloud
+// Credential Operator copies the same account into every component Secret, so
+// equal usernames mean the cluster still uses global credentials.
+func isComponentScoped(ownUsername string, components map[check.ComponentAccount]componentCredential) bool {
+	for _, credentials := range components {
+		if !strings.EqualFold(credentials.username, ownUsername) {
+			return true
+		}
+	}
+	return false
+}
+
+// connectComponentAccounts logs in with every available component credential so
+// that the canonical vCenter username and an authorization manager are
+// available to the privilege checks. A failure is recorded per account instead
+// of aborting the whole check run, so the finding is reported by the check that
+// owns the account.
+func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *vspherecfg.VirtualCenterConfig, vcCredentials *vcenterCredentials) map[check.ComponentAccount]*check.ComponentAccountCredentials {
+	accounts := make(map[check.ComponentAccount]*check.ComponentAccountCredentials)
+	for account, credentials := range vcCredentials.components {
+		client, err := newVimClient(ctx, vCenter, credentials.username, credentials.password)
+		if err != nil {
+			accounts[account] = &check.ComponentAccountCredentials{
+				Err: fmt.Errorf("failed to connect with %s credentials: %v", account, err),
+			}
+			continue
+		}
+
+		user, err := session.NewManager(client.Client).UserSession(ctx)
+		if err != nil {
+			_ = client.Logout(ctx)
+			accounts[account] = &check.ComponentAccountCredentials{
+				Err: fmt.Errorf("failed to get %s user session: %v", account, err),
+			}
+			continue
+		}
+
+		klog.V(2).Infof("Connected to %s as %s for %s account", vCenter.VCenterIP, user.UserName, account)
+		accounts[account] = &check.ComponentAccountCredentials{
+			Username:      user.UserName,
+			AuthManager:   object.NewAuthorizationManager(client.Client),
+			GovmomiClient: client,
+		}
+	}
+	return accounts
 }
 
 func (c *vSphereChecker) getCredentials(vCenterAddress string) (string, string, error) {
@@ -194,15 +324,52 @@ func (c *vSphereChecker) getCredentials(vCenterAddress string) (string, string, 
 	if err != nil {
 		return "", "", err
 	}
+	return credentialsFromSecret(secret, vCenterAddress)
+}
+
+// getComponentCredentials returns the account of a component from its Secret.
+// A missing Secret or a missing vCenter key is not an error: pre-TP clusters
+// do not deliver component Secrets and fall back to global behavior.
+func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCenterAddress string) (string, string, bool, error) {
+	var lister corelister.SecretLister
+	switch ref.account {
+	case check.AccountMachineManagement:
+		lister = c.controller.machineAPISecretLister
+	case check.AccountStorage:
+		lister = c.controller.csiSecretLister
+	default:
+		return "", "", false, fmt.Errorf("unsupported component account %q", ref.account)
+	}
+
+	secret, err := lister.Secrets(ref.namespace).Get(ref.secretName)
+	if apierrors.IsNotFound(err) {
+		klog.V(4).Infof("Secret %s/%s not found, using global credentials", ref.namespace, ref.secretName)
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+
+	username, password, err := credentialsFromSecret(secret, vCenterAddress)
+	if err != nil {
+		klog.V(2).Infof("Ignoring %s credentials in %s/%s: %v", ref.account, ref.namespace, ref.secretName, err)
+		return "", "", false, nil
+	}
+	return username, password, true, nil
+}
+
+// credentialsFromSecret extracts the <vCenter>.username and <vCenter>.password
+// pair from a credential Secret.
+func credentialsFromSecret(secret *v1.Secret, vCenterAddress string) (string, string, error) {
 	userKey := vCenterAddress + "." + "username"
 	username, ok := secret.Data[userKey]
 	if !ok {
-		return "", "", fmt.Errorf("error parsing secret %q: key %q not found", cloudCredentialsSecretName, userKey)
+		return "", "", fmt.Errorf("error parsing secret %q: key %q not found", secret.Name, userKey)
 	}
 	passwordKey := vCenterAddress + "." + "password"
 	password, ok := secret.Data[passwordKey]
 	if !ok {
-		return "", "", fmt.Errorf("error parsing secret %q: key %q not found", cloudCredentialsSecretName, passwordKey)
+		return "", "", fmt.Errorf("error parsing secret %q: key %q not found", secret.Name, passwordKey)
 	}
 
 	return string(username), string(password), nil
@@ -408,10 +575,28 @@ func parseConfig(data string) (*util.VSphereConfig, error) {
 }
 
 func newClient(ctx context.Context, cfg *vspherecfg.VirtualCenterConfig, username, password string) (*govmomi.Client, *rest.Client, error) {
+	client, err := newVimClient(ctx, cfg, username, password)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, *util.Timeout)
+	defer cancel()
+	restClient := rest.NewClient(client.Client)
+	if err := restClient.Login(tctx, url.UserPassword(username, password)); err != nil {
+		client.Logout(context.TODO())
+		return nil, nil, fmt.Errorf("unable to login to vCenter REST API: %w", err)
+	}
+
+	return client, restClient, nil
+}
+
+// newVimClient creates a SOAP client and logs in with the given credentials.
+func newVimClient(ctx context.Context, cfg *vspherecfg.VirtualCenterConfig, username, password string) (*govmomi.Client, error) {
 	serverAddress := cfg.VCenterIP
 	serverURL, err := soap.ParseURL(serverAddress)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to parse config file: %s", err)
+		return nil, fmt.Errorf("failed to parse config file: %s", err)
 	}
 
 	insecure := cfg.InsecureFlag
@@ -426,7 +611,7 @@ func newClient(ctx context.Context, cfg *vspherecfg.VirtualCenterConfig, usernam
 	client, err := govmomi.NewClient(tctx, serverURL, insecure)
 
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	// Set up user agent before login for being able to track vpdo component in vcenter sessions list
@@ -434,16 +619,10 @@ func newClient(ctx context.Context, cfg *vspherecfg.VirtualCenterConfig, usernam
 	client.UserAgent = fmt.Sprintf("vsphere-problem-detector/%s", vpdVersion)
 
 	if err := client.Login(tctx, url.UserPassword(username, password)); err != nil {
-		return nil, nil, fmt.Errorf("unable to login to vCenter: %w", err)
+		return nil, fmt.Errorf("unable to login to vCenter: %w", err)
 	}
 
-	restClient := rest.NewClient(client.Client)
-	if err := restClient.Login(tctx, url.UserPassword(username, password)); err != nil {
-		client.Logout(context.TODO())
-		return nil, nil, fmt.Errorf("unable to login to vCenter REST API: %w", err)
-	}
-
-	return client, restClient, nil
+	return client, nil
 }
 
 // isValidvCenterUsernameWithDomain checks whether username is valid or not.
