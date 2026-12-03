@@ -137,12 +137,7 @@ func (v *vSphereChecker) runChecks(ctx context.Context, clusterInfo *util.Cluste
 	return resultCollector, nil
 }
 
-func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, error) {
-	// use api infra as the basis of
-	// variables instead of intree
-	// external won't have these values...
-	var checkContext *check.CheckContext
-
+func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.CheckContext, retErr error) {
 	cfgString, err := c.getVSphereConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -154,13 +149,26 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 		return nil, fmt.Errorf("failed to parse config: %s", err)
 	}
 
+	// Clean up every session opened so far if connect fails part-way. On
+	// success the caller (runChecks) owns the logout.
+	var openedClients []*govmomi.Client
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for _, client := range openedClients {
+			if err := client.Logout(ctx); err != nil {
+				log.Logf("Failed to logout session during failed connect: %v", err)
+			}
+		}
+	}()
+
 	// Gather the detector's credentials and the component credentials before
-	// connecting. The credential mode is determined by whether the component
-	// Secrets hold accounts different from the detector's own: with global
-	// credentials the Cloud Credential Operator copies the same account into
-	// every component Secret.
+	// connecting. The credential mode is determined per vCenter by whether the
+	// component Secrets hold an account different from the detector's own: with
+	// global credentials the Cloud Credential Operator copies the same account
+	// into every component Secret.
 	credentialsByServer := make(map[string]*vcenterCredentials)
-	componentScoped := false
 	for _, vCenter := range cfg.Config.VirtualCenter {
 		ownUsername, ownPassword, err := c.getCredentials(vCenter.VCenterIP)
 		if err != nil {
@@ -181,10 +189,8 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 				continue
 			}
 			vcCredentials.components[ref.account] = componentCredential{username: username, password: password}
-			if isComponentScoped(ownUsername, vcCredentials.components) {
-				componentScoped = true
-			}
 		}
+		vcCredentials.componentScoped = isComponentScoped(ownUsername, vcCredentials.components)
 		credentialsByServer[vCenter.VCenterIP] = vcCredentials
 	}
 
@@ -214,6 +220,7 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 		} else {
 			syncErrrorMetric.WithLabelValues("InvalidCredentials").Set(0)
 		}
+		openedClients = append(openedClients, vmClient)
 		if _, ok := cfg.Config.VirtualCenter[vCenter.VCenterIP]; ok {
 			cfg.Config.VirtualCenter[vCenter.VCenterIP].User = username
 		}
@@ -228,32 +235,33 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 		klog.V(2).Infof("Connected to %s as %s", vCenter.VCenterIP, username)
 
 		vCenterInfo := check.VCenter{
-			VCenterName:   vCenter.VCenterIP,
-			TagManager:    vapitags.NewManager(restClient),
-			GovmomiClient: vmClient,
-			VMClient:      vmClient.Client,
+			VCenterName:    vCenter.VCenterIP,
+			TagManager:     vapitags.NewManager(restClient),
+			GovmomiClient:  vmClient,
+			VMClient:       vmClient.Client,
+			CredentialMode: check.CredentialModeGlobal,
 			// Each check run gets its own cache
 			Cache: cache.NewCheckCache(vmClient.Client),
 		}
 
-		if componentScoped {
+		if vcCredentials.componentScoped {
+			vCenterInfo.CredentialMode = check.CredentialModeComponentScoped
 			vCenterInfo.ComponentCredentials = c.connectComponentAccounts(ctx, vCenter, vcCredentials)
+			for _, credentials := range vCenterInfo.ComponentCredentials {
+				if credentials.GovmomiClient != nil {
+					openedClients = append(openedClients, credentials.GovmomiClient)
+				}
+			}
+			klog.V(2).Infof("Detected component-scoped vSphere credentials for %s", vCenter.VCenterIP)
 		}
 
 		vCenters[vCenterInfo.VCenterName] = &vCenterInfo
 	}
 
-	credentialMode := check.CredentialModeGlobal
-	if componentScoped {
-		credentialMode = check.CredentialModeComponentScoped
-		klog.V(2).Infof("Detected component-scoped vSphere credentials")
-	}
-
 	checkContext = &check.CheckContext{
-		Context:        ctx,
-		VMConfig:       cfg,
-		VCenters:       vCenters,
-		CredentialMode: credentialMode,
+		Context:  ctx,
+		VMConfig: cfg,
+		VCenters: vCenters,
 	}
 
 	return checkContext, nil
@@ -261,9 +269,10 @@ func (c *vSphereChecker) connect(ctx context.Context) (*check.CheckContext, erro
 
 // vcenterCredentials holds the raw credentials read for one vCenter.
 type vcenterCredentials struct {
-	username   string
-	password   string
-	components map[check.ComponentAccount]componentCredential
+	username        string
+	password        string
+	components      map[check.ComponentAccount]componentCredential
+	componentScoped bool
 }
 
 type componentCredential struct {

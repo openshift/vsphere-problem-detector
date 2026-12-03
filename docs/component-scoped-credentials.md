@@ -31,11 +31,14 @@ With global credentials the Cloud Credential Operator copies the same account
 into every component Secret, so the usernames are equal. Component-scoped
 clusters deliver a distinct username per Secret.
 
-- If no component Secret exists (pre-Tech-Preview clusters, UPI clusters without
-  the component Secrets) or every component Secret holds the detector's own
-  account, the detector keeps the legacy global behavior.
-- If a component Secret holds a different account, the cluster is treated as
-  component-scoped and each account is validated separately.
+The mode is evaluated **per vCenter**, so an inconsistent multi-vCenter cluster
+is validated one vCenter at a time:
+
+- If no component Secret entry exists for a vCenter (pre-Tech-Preview clusters,
+  UPI clusters without the component Secrets, or a vCenter that still shares the
+  detector's account), that vCenter keeps the legacy global behavior.
+- If a component Secret holds a different account for a vCenter, that vCenter is
+  treated as component-scoped and each account is validated separately.
 
 A component Secret that is present but cannot be authenticated is reported as a
 failure of the check that owns that account; it does not abort the remaining

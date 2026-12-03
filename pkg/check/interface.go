@@ -68,9 +68,6 @@ type CheckContext struct {
 	KubeClient       KubeClient
 	ClusterInfo      *util.ClusterInfo
 	PlatformSpec     *ocpv1.VSpherePlatformSpec
-	// CredentialMode records how vCenter credentials are delivered to the
-	// cluster components. The zero value is treated as global credentials.
-	CredentialMode CredentialMode
 }
 
 // VCenter contains all specific vCenter information needed for performing checks
@@ -85,8 +82,14 @@ type VCenter struct {
 	RegionTagCategoryID string
 	ZoneTagCategoryID   string
 	Model               simulator.Model
+	// CredentialMode records how vCenter credentials are delivered to the
+	// cluster components on this vCenter. The zero value is treated as global
+	// credentials. It is tracked per vCenter so that an inconsistent or
+	// partially migrated multi-vCenter cluster is validated one vCenter at a
+	// time.
+	CredentialMode CredentialMode
 	// ComponentCredentials holds the resolved identities of components that
-	// have their own vCenter account. It is only populated when the cluster
+	// have their own vCenter account. It is only populated when this vCenter
 	// uses component-scoped credentials; it is nil in global mode.
 	ComponentCredentials map[ComponentAccount]*ComponentAccountCredentials
 }

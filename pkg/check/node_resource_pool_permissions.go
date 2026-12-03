@@ -38,7 +38,7 @@ func (c *CheckResourcePoolPermissions) checkResourcePoolPrivileges(ctx *CheckCon
 	}
 	c.resourcePools[resourcePoolPath] = resourcePool
 
-	if ctx.componentScoped() {
+	if vCenter.componentScoped() {
 		// VM placement is owned by the machine management account.
 		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", resourcePoolPath)); err != nil {
 			return err

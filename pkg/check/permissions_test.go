@@ -396,7 +396,7 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 			AccountMachineManagement: {Username: machineManagementUser, AuthManager: mocks.machine},
 			AccountStorage:           {Username: storageUser, AuthManager: mocks.storage},
 		}
-		simctx.CredentialMode = CredentialModeComponentScoped
+		vCenter.CredentialMode = CredentialModeComponentScoped
 	}
 
 	tests := []struct {
@@ -472,7 +472,7 @@ func TestComponentScopedNodePermissions(t *testing.T) {
 	vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
 		AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
 	}
-	simctx.CredentialMode = CredentialModeComponentScoped
+	vCenter.CredentialMode = CredentialModeComponentScoped
 
 	// A custom resource pool triggers the resource pool check instead of the
 	// compute cluster check.
@@ -505,7 +505,7 @@ func TestComponentScopedDatastorePermissions(t *testing.T) {
 	finder := find.NewFinder(vCenter.VMClient)
 	const storageUser = "storage@vsphere.local"
 
-	simctx.CredentialMode = CredentialModeComponentScoped
+	vCenter.CredentialMode = CredentialModeComponentScoped
 	for _, missing := range []*permissionGroup{nil, &permissionDatastore} {
 		storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, componentPermissions[AccountStorage], missing, nil)
 		if err != nil {
@@ -567,7 +567,7 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 		t.Fatalf("failed to build storage auth manager: %v", err)
 	}
 	vCenter.AuthManager = detectorAuth
-	simctx.CredentialMode = CredentialModeComponentScoped
+	vCenter.CredentialMode = CredentialModeComponentScoped
 	simctx.VCenters["dc0"].ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
 		AccountStorage: {Username: "storage@vsphere.local", AuthManager: storageAuth},
 	}
@@ -632,4 +632,67 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestMixedCredentialModePerVCenter verifies that the credential mode is
+// evaluated per vCenter. A multi-vCenter cluster with one component-scoped
+// vCenter must not force the other vCenter onto the component-scoped path,
+// which would report missing component credentials that are not needed there.
+func TestMixedCredentialModePerVCenter(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithMultiVCenters(),
+	}
+	simctx, cleanup, err := SetupSimulatorWithConfig(kubeClient, testlib.DefaultModel, "config_multi-vcenter.ini")
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	scopedVCenter := simctx.VCenters["vcenter.test.openshift.com"]
+	globalVCenter := simctx.VCenters["vcenter2.test.openshift.com"]
+	if scopedVCenter == nil || globalVCenter == nil {
+		t.Fatalf("expected both simulators, got %v", simctx.VCenters)
+	}
+
+	const (
+		machineManagementUser = "machine-management@vsphere.local"
+		storageUser           = "storage@vsphere.local"
+	)
+
+	scopedFinder := find.NewFinder(scopedVCenter.VMClient)
+	detectorAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, scopedVCenter.Username, componentPermissions[AccountVSphereProblemDetector], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build detector auth manager: %v", err)
+	}
+	machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, machineManagementUser, componentPermissions[AccountMachineManagement], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build machine auth manager: %v", err)
+	}
+	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, scopedFinder, storageUser, componentPermissions[AccountStorage], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build storage auth manager: %v", err)
+	}
+
+	scopedVCenter.CredentialMode = CredentialModeComponentScoped
+	scopedVCenter.AuthManager = detectorAuth
+	scopedVCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+		AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
+		AccountStorage:           {Username: storageUser, AuthManager: storageAuth},
+	}
+
+	// The other vCenter keeps global credentials and must only need its own
+	// account.
+	globalFinder := find.NewFinder(globalVCenter.VMClient)
+	globalAuth, err := buildAuthManagerClient(ctx, mockCtrl, globalFinder, globalVCenter.Username, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build global auth manager: %v", err)
+	}
+	globalVCenter.AuthManager = globalAuth
+	globalVCenter.CredentialMode = CredentialModeGlobal
+
+	assert.NoError(t, CheckAccountPermissions(simctx))
 }

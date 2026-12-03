@@ -264,8 +264,8 @@ var componentPermissions = map[ComponentAccount]map[permissionGroup][]string{
 	},
 }
 
-func (ctx *CheckContext) componentScoped() bool {
-	return ctx.CredentialMode == CredentialModeComponentScoped
+func (vc *VCenter) componentScoped() bool {
+	return vc.CredentialMode == CredentialModeComponentScoped
 }
 
 // accountAccess returns the username and AuthManager for an account. The
@@ -380,7 +380,7 @@ func checkFolderPrivileges(ctx *CheckContext, vCenter *VCenter, folderPath strin
 }
 
 func checkDatastorePrivileges(ctx *CheckContext, vCenter *VCenter, dataStoreName string, dsRef types.ManagedObjectReference) error {
-	if ctx.componentScoped() {
+	if vCenter.componentScoped() {
 		// Datastore operations are owned by the storage account. Checking the
 		// detector's own account here would report the storage account's
 		// provisioning privileges as missing from the detector.
@@ -410,13 +410,6 @@ func getFolderReference(ctx context.Context, path string, finder *find.Finder) (
 // the component that owns it: the detector's own read-only account, the machine
 // management account and the storage account.
 func CheckAccountPermissions(ctx *CheckContext) error {
-	if ctx.componentScoped() {
-		return checkComponentScopedPermissions(ctx)
-	}
-	return checkGlobalPermissions(ctx)
-}
-
-func checkGlobalPermissions(ctx *CheckContext) error {
 	var errs []error
 
 	for _, fd := range ctx.PlatformSpec.FailureDomains {
@@ -425,68 +418,79 @@ func checkGlobalPermissions(ctx *CheckContext) error {
 			return fmt.Errorf("unable to check permissions.  vCenter %v not found", fd.Server)
 		}
 
-		matchingDC, err := getDatacenter(ctx, vCenter, fd.Topology.Datacenter)
-		if err != nil {
-			return err
+		// The credential mode is evaluated per vCenter so that an inconsistent
+		// multi-vCenter cluster does not validate a global-credential vCenter
+		// against component matrices (or vice versa).
+		var err error
+		if vCenter.componentScoped() {
+			err = checkComponentScopedFailureDomain(ctx, vCenter, fd)
+		} else {
+			err = checkGlobalFailureDomain(ctx, vCenter, fd)
 		}
-
-		ds, err := getDataStoreByName(ctx, vCenter, fd.Topology.Datastore, matchingDC)
-		if err != nil {
-			errs = append(errs, err)
-		}
-
-		if ds != nil {
-			err = checkDatastorePrivileges(ctx, vCenter, fd.Topology.Datastore, ds.Reference())
-			if err != nil {
-				errs = append(errs, err)
-			}
-		}
-
-		err = checkDatacenterPrivileges(ctx, vCenter, fd.Topology.Datacenter)
 		if err != nil {
 			errs = append(errs, err)
-		}
-
-		err = checkFolderPrivileges(ctx, vCenter, "/", permissionVcenter)
-		if err != nil {
-			errs = append(errs, err)
-		}
-
-		if fd.Topology.Folder != "" {
-			err = checkFolderPrivileges(ctx, vCenter, fd.Topology.Folder, permissionFolder)
-			if err != nil {
-				errs = append(errs, err)
-			}
 		}
 	}
 
-	if len(errs) > 0 {
-		return join(errs)
-	}
-	return nil
+	return joinErrList(errs)
 }
 
-func checkComponentScopedPermissions(ctx *CheckContext) error {
+func checkGlobalFailureDomain(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec) error {
 	var errs []error
 
-	for _, fd := range ctx.PlatformSpec.FailureDomains {
-		vCenter := ctx.VCenters[fd.Server]
-		if vCenter == nil {
-			return fmt.Errorf("unable to check permissions.  vCenter %v not found", fd.Server)
-		}
-
-		matchingDC, err := getDatacenter(ctx, vCenter, fd.Topology.Datacenter)
-		if err != nil {
-			return err
-		}
-
-		objects, objectErrs := getFailureDomainObjects(ctx, vCenter, fd, matchingDC)
-		errs = append(errs, objectErrs...)
-
-		errs = append(errs, checkDetectorAccountPermissions(ctx, vCenter, fd, objects))
-		errs = append(errs, checkMachineManagementPermissions(ctx, vCenter, fd, matchingDC, objects))
-		errs = append(errs, checkStoragePermissions(ctx, vCenter, fd, objects))
+	matchingDC, err := getDatacenter(ctx, vCenter, fd.Topology.Datacenter)
+	if err != nil {
+		return err
 	}
+
+	ds, err := getDataStoreByName(ctx, vCenter, fd.Topology.Datastore, matchingDC)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if ds != nil {
+		err = checkDatastorePrivileges(ctx, vCenter, fd.Topology.Datastore, ds.Reference())
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	err = checkDatacenterPrivileges(ctx, vCenter, fd.Topology.Datacenter)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	err = checkFolderPrivileges(ctx, vCenter, "/", permissionVcenter)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if fd.Topology.Folder != "" {
+		err = checkFolderPrivileges(ctx, vCenter, fd.Topology.Folder, permissionFolder)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return joinErrList(errs)
+}
+
+func checkComponentScopedFailureDomain(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec) error {
+	var errs []error
+
+	matchingDC, err := getDatacenter(ctx, vCenter, fd.Topology.Datacenter)
+	if err != nil {
+		return err
+	}
+
+	objects, objectErrs := getFailureDomainObjects(ctx, vCenter, fd, matchingDC)
+	errs = append(errs, objectErrs...)
+
+	errs = append(errs,
+		checkDetectorAccountPermissions(ctx, vCenter, fd, objects),
+		checkMachineManagementPermissions(ctx, vCenter, fd, matchingDC, objects),
+		checkStoragePermissions(ctx, vCenter, fd, objects),
+	)
 
 	return joinErrList(errs)
 }
