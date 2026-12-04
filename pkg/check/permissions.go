@@ -358,6 +358,32 @@ func (vc *VCenter) componentScoped() bool {
 	return vc.CredentialMode == CredentialModeComponentScoped
 }
 
+// componentAccountSecrets documents where each component's vCenter account is
+// delivered. It is used only to make privilege failures say which credential to
+// fix; keep it in sync with the operator's componentCredentialRefs.
+var componentAccountSecrets = map[ComponentAccount]string{
+	AccountMachineManagement:      "openshift-machine-api/vsphere-cloud-credentials",
+	AccountMachineConfigOperator:  "openshift-machine-config-operator/vsphere-cloud-credentials",
+	AccountStorage:                "openshift-cluster-csi-drivers/vmware-vsphere-cloud-credentials",
+	AccountVSphereProblemDetector: "openshift-cluster-storage-operator/vsphere-cloud-credentials",
+}
+
+func accountSecret(account ComponentAccount) string {
+	if secret, ok := componentAccountSecrets[account]; ok {
+		return secret
+	}
+	return "unknown secret"
+}
+
+// accountDescription identifies an account, its vSphere user and the Secret it
+// came from, so that a privilege failure says exactly which credential to fix.
+func accountDescription(vCenter *VCenter, account ComponentAccount, username string) string {
+	if username == "" {
+		username = "unknown"
+	}
+	return fmt.Sprintf("%s account (user %q, secret %s) on vCenter %s", account, username, accountSecret(account), vCenter.VCenterName)
+}
+
 // accountAccess returns the username and AuthManager for an account. The
 // detector's own account is always available; the other accounts must have
 // been resolved by the operator from their component Secrets.
@@ -367,13 +393,13 @@ func accountAccess(vCenter *VCenter, account ComponentAccount) (string, AuthMana
 	}
 	creds := vCenter.ComponentCredentials[account]
 	if creds == nil {
-		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: credentials are not available", account, vCenter.VCenterName)
+		return "", nil, fmt.Errorf("unable to validate %s account on vCenter %s: expected credentials in secret %s were not found", account, vCenter.VCenterName, accountSecret(account))
 	}
 	if creds.Err != nil {
-		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: %v", account, vCenter.VCenterName, creds.Err)
+		return "", nil, fmt.Errorf("unable to validate %s account (secret %s) on vCenter %s: %v", account, accountSecret(account), vCenter.VCenterName, creds.Err)
 	}
 	if creds.Username == "" || creds.AuthManager == nil {
-		return "", nil, fmt.Errorf("unable to validate %s permissions on vCenter %s: credentials are not available", account, vCenter.VCenterName)
+		return "", nil, fmt.Errorf("unable to validate %s account on vCenter %s: credentials in secret %s are incomplete", account, vCenter.VCenterName, accountSecret(account))
 	}
 	return creds.Username, creds.AuthManager, nil
 }
@@ -407,7 +433,7 @@ func checkAccountPrivileges(ctx *CheckContext, vCenter *VCenter, account Compone
 		return err
 	}
 	if err := comparePrivileges(ctx.Context, username, mo, authManager, required); err != nil {
-		return fmt.Errorf("%s account on vCenter %s: missing privileges for %s: %s", account, vCenter.VCenterName, object, err.Error())
+		return fmt.Errorf("%s: missing privileges for %s: %s", accountDescription(vCenter, account, username), object, err.Error())
 	}
 	return nil
 }
@@ -461,7 +487,7 @@ func checkDatacenterPrivileges(ctx *CheckContext, vCenter *VCenter, dataCenterNa
 		return err
 	}
 	if err := comparePrivileges(ctx.Context, vCenter.Username, matchingDC.Reference(), vCenter.AuthManager, permissions[permissionDatacenter]); err != nil {
-		return fmt.Errorf("missing privileges for datacenter %s: %s", dataCenterName, err.Error())
+		return fmt.Errorf("%s: missing privileges for datacenter %s: %s", accountDescription(vCenter, AccountVSphereProblemDetector, vCenter.Username), dataCenterName, err.Error())
 	}
 	return nil
 }
@@ -474,7 +500,7 @@ func checkFolderPrivileges(ctx *CheckContext, vCenter *VCenter, folderPath strin
 		return err
 	}
 	if err := comparePrivileges(ctx.Context, vCenter.Username, folder.Reference(), vCenter.AuthManager, permissions[group]); err != nil {
-		return fmt.Errorf("missing privileges for %s: %s", group, err.Error())
+		return fmt.Errorf("%s: missing privileges for %s: %s", accountDescription(vCenter, AccountVSphereProblemDetector, vCenter.Username), group, err.Error())
 	}
 	return nil
 }
@@ -487,7 +513,7 @@ func checkDatastorePrivileges(ctx *CheckContext, vCenter *VCenter, dataStoreName
 		return checkComponentPrivileges(ctx, vCenter, AccountStorage, dsRef, permissionDatastore, fmt.Sprintf("datastore %s", dataStoreName))
 	}
 	if err := comparePrivileges(ctx.Context, vCenter.Username, dsRef, vCenter.AuthManager, permissions[permissionDatastore]); err != nil { //
-		return fmt.Errorf("missing privileges for datastore %s: %s", dataStoreName, err.Error())
+		return fmt.Errorf("%s: missing privileges for datastore %s: %s", accountDescription(vCenter, AccountVSphereProblemDetector, vCenter.Username), dataStoreName, err.Error())
 	}
 	return nil
 }

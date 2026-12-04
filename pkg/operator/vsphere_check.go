@@ -211,7 +211,12 @@ func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.Check
 			if !found {
 				continue
 			}
-			vcCredentials.components[ref.account] = componentCredential{username: username, password: password}
+			vcCredentials.components[ref.account] = componentCredential{
+				username:   username,
+				password:   password,
+				namespace:  ref.namespace,
+				secretName: ref.secretName,
+			}
 		}
 		vcCredentials.componentScoped = isComponentScoped(ownUsername, vcCredentials.components) || len(vcCredentials.componentErrors) > 0
 		credentialsByServer[vCenter.VCenterIP] = vcCredentials
@@ -300,8 +305,10 @@ type vcenterCredentials struct {
 }
 
 type componentCredential struct {
-	username string
-	password string
+	username   string
+	password   string
+	namespace  string
+	secretName string
 }
 
 // isComponentScoped reports whether the component Secrets hold an account
@@ -329,7 +336,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 		if err != nil {
 			componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidCredentials").Set(1)
 			accounts[account] = &check.ComponentAccountCredentials{
-				Err: fmt.Errorf("failed to connect with %s credentials: %v", account, err),
+				Err: fmt.Errorf("failed to connect with %s credentials (secret %s/%s): %v", account, credentials.namespace, credentials.secretName, err),
 			}
 			continue
 		}
@@ -341,7 +348,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 				log.Logf("Failed to logout %s account after user session error: %v", account, logoutErr)
 			}
 			accounts[account] = &check.ComponentAccountCredentials{
-				Err: fmt.Errorf("failed to get %s user session: %v", account, err),
+				Err: fmt.Errorf("failed to get %s user session (secret %s/%s): %v", account, credentials.namespace, credentials.secretName, err),
 			}
 			continue
 		}
@@ -351,12 +358,12 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 				log.Logf("Failed to logout %s account after empty user session: %v", account, logoutErr)
 			}
 			accounts[account] = &check.ComponentAccountCredentials{
-				Err: fmt.Errorf("failed to get %s user session: empty session", account),
+				Err: fmt.Errorf("failed to get %s user session (secret %s/%s): empty session", account, credentials.namespace, credentials.secretName),
 			}
 			continue
 		}
 
-		klog.V(2).Infof("Connected to %s as %s for %s account", vCenter.VCenterIP, user.UserName, account)
+		klog.V(2).Infof("Connected to %s as %s for %s account (secret %s/%s)", vCenter.VCenterIP, user.UserName, account, credentials.namespace, credentials.secretName)
 		accounts[account] = &check.ComponentAccountCredentials{
 			Username:      user.UserName,
 			AuthManager:   object.NewAuthorizationManager(client.Client),

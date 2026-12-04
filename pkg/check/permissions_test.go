@@ -424,24 +424,24 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 		{
 			name:            "detector account missing datastore browse",
 			detectorMissing: &permissionDatastore,
-			expectErr:       "vsphereProblemDetector account on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.Browse",
+			expectErr:       "vsphereProblemDetector account .* on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.Browse",
 		},
 		{
 			name:           "machine management account missing VM placement",
 			machineMissing: &permissionCluster,
-			expectErr:      "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
+			expectErr:      "machineManagement account .* on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
 		},
 		{
 			name:           "storage account missing datastore privileges",
 			storageMissing: &permissionDatastore,
-			expectErr:      "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read",
+			expectErr:      "storage account .* on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read",
 		},
 		{
 			name: "storage account missing VM disk privileges on the datacenter",
 			// With no pre-existing folder the storage role is granted on the
 			// datacenter, so the folder privileges are validated there.
 			storageMissing: &permissionDatacenter,
-			expectErr:      "storage account on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Config.AddRemoveDevice",
+			expectErr:      "storage account .* on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Config.AddRemoveDevice",
 		},
 	}
 
@@ -501,7 +501,7 @@ func TestComponentScopedNodePermissions(t *testing.T) {
 			name:     "default resource pool, missing compute cluster privilege",
 			override: &permissionCluster,
 			// The cluster group ends with VirtualMachine.Config.AddNewDisk.
-			expectErr: "machineManagement account on vCenter dc0: missing privileges for compute cluster .*: VirtualMachine.Config.AddNewDisk",
+			expectErr: "machineManagement account .* on vCenter dc0: missing privileges for compute cluster .*: VirtualMachine.Config.AddNewDisk",
 		},
 		{
 			name:               "custom resource pool, valid",
@@ -512,7 +512,7 @@ func TestComponentScopedNodePermissions(t *testing.T) {
 			customResourcePool: true,
 			override:           &permissionResourcePool,
 			// The resource pool group ends with VirtualMachine.Config.AddNewDisk.
-			expectErr: "machineManagement account on vCenter dc0: missing privileges for resource pool .*: VirtualMachine.Config.AddNewDisk",
+			expectErr: "machineManagement account .* on vCenter dc0: missing privileges for resource pool .*: VirtualMachine.Config.AddNewDisk",
 		},
 	}
 
@@ -577,7 +577,7 @@ func TestComponentScopedDatastorePermissions(t *testing.T) {
 		if missing == nil {
 			assert.NoError(t, err)
 		} else {
-			assert.Regexp(t, "storage account on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read", err)
+			assert.Regexp(t, "storage account .* on vCenter dc0: missing privileges for datastore LocalDS_0: System.Read", err)
 		}
 	}
 }
@@ -654,7 +654,7 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 			AuthManager: machineAuth,
 		}
 		err = CheckAccountPermissions(simctx)
-		assert.Regexp(t, "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: Host.Inventory.EditCluster", err)
+		assert.Regexp(t, "machineManagement account .* on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: Host.Inventory.EditCluster", err)
 	})
 
 	// A custom resource pool moves the placement privileges to the pool, but a
@@ -684,7 +684,7 @@ func TestComponentScopedHostGroupPermissions(t *testing.T) {
 				}
 				err = CheckAccountPermissions(simctx)
 				if test.expectErr {
-					assert.Regexp(t, "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0 VM group reconfiguration: Host.Inventory.EditCluster", err)
+					assert.Regexp(t, "machineManagement account .* on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0 VM group reconfiguration: Host.Inventory.EditCluster", err)
 				} else {
 					assert.NoError(t, err)
 				}
@@ -816,17 +816,17 @@ func TestComponentScopedMachineConfigOperatorPermissions(t *testing.T) {
 		{
 			name:      "missing datastore privileges",
 			override:  &permissionDatastore,
-			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.FileManagement",
+			expectErr: "machineConfigOperator account .* on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.FileManagement",
 		},
 		{
 			name:      "missing datacenter privileges",
 			override:  &permissionDatacenter,
-			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Provisioning.MarkAsTemplate",
+			expectErr: "machineConfigOperator account .* on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Provisioning.MarkAsTemplate",
 		},
 		{
 			name:      "missing default resource pool privileges",
 			override:  &permissionResourcePool,
-			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for default resource pool of compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
+			expectErr: "machineConfigOperator account .* on vCenter dc0: missing privileges for default resource pool of compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
 		},
 	}
 

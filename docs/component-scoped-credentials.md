@@ -75,11 +75,12 @@ validated against the Machine Config Operator boot image controller matrix.
 In global mode all of the above continue to use the detector's account and the
 combined privilege matrix, exactly as before.
 
-Failures are attributed to the account, the vCenter and the object, for example:
+Failures are attributed to the account, its vSphere user, the Secret it was read
+from, the vCenter and the object, for example:
 
 ```
-machineManagement account on vCenter vc.example.com: missing privileges for compute cluster /DC0/host/DC0_C0: Resource.AssignVMToPool
-storage account on vCenter vc.example.com: missing privileges for datastore LocalDS_0: Datastore.FileManagement
+machineManagement account (user "machineManagement-ocp@vsphere.local", secret openshift-machine-api/vsphere-cloud-credentials) on vCenter vc.example.com: missing privileges for compute cluster /DC0/host/DC0_C0: Resource.AssignVMToPool
+storage account (user "storage-ocp@vsphere.local", secret openshift-cluster-csi-drivers/vmware-vsphere-cloud-credentials) on vCenter vc.example.com: missing privileges for datastore LocalDS_0: Datastore.FileManagement
 ```
 
 ## Privilege matrices
