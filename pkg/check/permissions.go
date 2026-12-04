@@ -185,9 +185,14 @@ var componentPermissions = map[ComponentAccount]map[permissionGroup][]string{
 		},
 	},
 	// The machine management account provisions and manages VMs through the
-	// Machine API/CAPV and the Machine Config Operator boot image controller.
+	// Machine API/CAPV. It mirrors the installer's
+	// machineManagementPermissions(false), which is the legacy combined matrix
+	// (openshift/installer pkg/asset/installconfig/vsphere/permissions.go).
+	// Host.Inventory.EditCluster is added conditionally for HostGroup failure
+	// domains; see vmGroupReconfigurationPrivilege.
 	AccountMachineManagement: {
 		permissionVcenter: {
+			"Cns.Searchable",
 			"InventoryService.Tagging.AttachTag",
 			"InventoryService.Tagging.CreateCategory",
 			"InventoryService.Tagging.CreateTag",
@@ -201,50 +206,87 @@ var componentPermissions = map[ComponentAccount]map[permissionGroup][]string{
 		},
 		permissionCluster: {
 			"Resource.AssignVMToPool",
+			"VApp.AssignResourcePool",
+			"VApp.Import",
+			"VirtualMachine.Config.AddNewDisk",
+		},
+		permissionPortgroup: {
+			"Network.Assign",
+		},
+		permissionFolder: {
+			"Resource.AssignVMToPool",
+			"VApp.Import",
+			"VirtualMachine.Config.AddExistingDisk",
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.AddRemoveDevice",
+			"VirtualMachine.Config.AdvancedConfig",
+			"VirtualMachine.Config.Annotation",
+			"VirtualMachine.Config.CPUCount",
+			"VirtualMachine.Config.DiskExtend",
+			"VirtualMachine.Config.DiskLease",
+			"VirtualMachine.Config.EditDevice",
+			"VirtualMachine.Config.Memory",
+			"VirtualMachine.Config.RemoveDisk",
+			"VirtualMachine.Config.Rename",
+			"VirtualMachine.Config.ResetGuestInfo",
+			"VirtualMachine.Config.Resource",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Config.UpgradeVirtualHardware",
+			"VirtualMachine.Interact.GuestControl",
+			"VirtualMachine.Interact.PowerOff",
+			"VirtualMachine.Interact.PowerOn",
+			"VirtualMachine.Interact.Reset",
+			"VirtualMachine.Inventory.Create",
+			"VirtualMachine.Inventory.CreateFromExisting",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.Clone",
+			"VirtualMachine.Provisioning.MarkAsTemplate",
+			"VirtualMachine.Provisioning.DeployTemplate",
+			"InventoryService.Tagging.ObjectAttachable",
+		},
+		permissionDatacenter: {
+			"Resource.AssignVMToPool",
+			"VApp.Import",
+			"VirtualMachine.Config.AddExistingDisk",
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.AddRemoveDevice",
+			"VirtualMachine.Config.AdvancedConfig",
+			"VirtualMachine.Config.Annotation",
+			"VirtualMachine.Config.CPUCount",
+			"VirtualMachine.Config.DiskExtend",
+			"VirtualMachine.Config.DiskLease",
+			"VirtualMachine.Config.EditDevice",
+			"VirtualMachine.Config.Memory",
+			"VirtualMachine.Config.RemoveDisk",
+			"VirtualMachine.Config.Rename",
+			"VirtualMachine.Config.ResetGuestInfo",
+			"VirtualMachine.Config.Resource",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Config.UpgradeVirtualHardware",
+			"VirtualMachine.Interact.GuestControl",
+			"VirtualMachine.Interact.PowerOff",
+			"VirtualMachine.Interact.PowerOn",
+			"VirtualMachine.Interact.Reset",
+			"VirtualMachine.Inventory.Create",
+			"VirtualMachine.Inventory.CreateFromExisting",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.Clone",
+			"VirtualMachine.Provisioning.DeployTemplate",
+			"VirtualMachine.Provisioning.MarkAsTemplate",
+			"Folder.Create",
+			"Folder.Delete",
+			"InventoryService.Tagging.ObjectAttachable",
 		},
 		permissionDatastore: {
 			"Datastore.AllocateSpace",
 			"Datastore.Browse",
-		},
-		permissionFolder: {
-			"VirtualMachine.Config.AddNewDisk",
-			"VirtualMachine.Config.AddRemoveDevice",
-			"VirtualMachine.Config.AdvancedConfig",
-			"VirtualMachine.Config.Annotation",
-			"VirtualMachine.Config.CPUCount",
-			"VirtualMachine.Config.DiskExtend",
-			"VirtualMachine.Config.EditDevice",
-			"VirtualMachine.Config.Memory",
-			"VirtualMachine.Config.RemoveDisk",
-			"VirtualMachine.Config.Settings",
-			"VirtualMachine.Interact.PowerOff",
-			"VirtualMachine.Interact.PowerOn",
-			"VirtualMachine.Inventory.CreateFromExisting",
-			"VirtualMachine.Inventory.Delete",
-			"VirtualMachine.Provisioning.Clone",
-			"VirtualMachine.Provisioning.DeployTemplate",
-		},
-		permissionDatacenter: {
-			"Resource.AssignVMToPool",
-			"VirtualMachine.Config.AddNewDisk",
-			"VirtualMachine.Config.AddRemoveDevice",
-			"VirtualMachine.Config.AdvancedConfig",
-			"VirtualMachine.Config.Annotation",
-			"VirtualMachine.Config.CPUCount",
-			"VirtualMachine.Config.DiskExtend",
-			"VirtualMachine.Config.EditDevice",
-			"VirtualMachine.Config.Memory",
-			"VirtualMachine.Config.RemoveDisk",
-			"VirtualMachine.Config.Settings",
-			"VirtualMachine.Interact.PowerOff",
-			"VirtualMachine.Interact.PowerOn",
-			"VirtualMachine.Inventory.CreateFromExisting",
-			"VirtualMachine.Inventory.Delete",
-			"VirtualMachine.Provisioning.Clone",
-			"VirtualMachine.Provisioning.DeployTemplate",
+			"Datastore.FileManagement",
+			"InventoryService.Tagging.ObjectAttachable",
 		},
 		permissionResourcePool: {
 			"Resource.AssignVMToPool",
+			"VApp.AssignResourcePool",
+			"VApp.Import",
 			"VirtualMachine.Config.AddNewDisk",
 		},
 	},
@@ -340,7 +382,17 @@ func accountAccess(vCenter *VCenter, account ComponentAccount) (string, AuthMana
 // privileges of group on mo. Failures name the account, the vCenter and the
 // object so that the finding is attributed to the owning component.
 func checkComponentPrivileges(ctx *CheckContext, vCenter *VCenter, account ComponentAccount, mo types.ManagedObjectReference, group permissionGroup, object string) error {
-	return checkAccountPrivileges(ctx, vCenter, account, mo, componentPermissions[account][group], object)
+	groups, ok := componentPermissions[account]
+	if !ok {
+		return fmt.Errorf("no privilege matrix defined for account %q", account)
+	}
+	required, ok := groups[group]
+	if !ok {
+		// A missing group would silently validate nothing; make the typo
+		// visible instead.
+		return fmt.Errorf("no %q privilege group defined for account %q", group, account)
+	}
+	return checkAccountPrivileges(ctx, vCenter, account, mo, required, object)
 }
 
 // checkAccountPrivileges validates that the component account holds required on

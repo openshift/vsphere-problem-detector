@@ -284,13 +284,45 @@ func TestGetComponentCredentials(t *testing.T) {
 		}
 	})
 
-	t.Run("missing vCenter key is ignored", func(t *testing.T) {
+	t.Run("missing vCenter key is reported", func(t *testing.T) {
 		_, _, found, err := checker.getComponentCredentials(refFor(check.AccountMachineManagement), "other.example.com")
+		if err == nil {
+			t.Fatal("expected the missing vCenter key to be reported")
+		}
+		if found {
+			t.Error("expected missing vCenter key to be reported as not found")
+		}
+		if !strings.Contains(err.Error(), "other.example.com.username") {
+			t.Errorf("expected error to name the missing key, got: %v", err)
+		}
+	})
+
+	t.Run("empty credentials are treated as absent", func(t *testing.T) {
+		emptySecret := &v1.Secret{}
+		emptySecret.Name = machineAPICredentialsSecretName
+		emptySecret.Namespace = machineAPINamespace
+		emptySecret.Data = map[string][]byte{
+			"empty.example.com.username": []byte(""),
+			"empty.example.com.password": []byte(""),
+		}
+		emptyIndexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+			k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+		})
+		if err := emptyIndexer.Add(emptySecret); err != nil {
+			t.Fatalf("failed to add secret: %v", err)
+		}
+		emptyChecker := &vSphereChecker{
+			controller: &vSphereProblemDetectorController{
+				machineAPISecretLister: corelister.NewSecretLister(emptyIndexer),
+			},
+		}
+
+		_, _, found, err := emptyChecker.getComponentCredentials(refFor(check.AccountMachineManagement), "empty.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if found {
-			t.Error("expected missing vCenter key to be reported as not found")
+			t.Error("expected empty credentials to be treated as absent")
 		}
 	})
 }

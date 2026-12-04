@@ -35,11 +35,13 @@ clusters deliver a distinct username per Secret.
 The mode is evaluated **per vCenter**, so an inconsistent multi-vCenter cluster
 is validated one vCenter at a time:
 
-- If no component Secret entry exists for a vCenter (pre-Tech-Preview clusters,
-  UPI clusters without the component Secrets, or a vCenter that still shares the
-  detector's account), that vCenter keeps the legacy global behavior.
-- If a component Secret holds a different account for a vCenter, that vCenter is
-  treated as component-scoped and each account is validated separately.
+- A vCenter with no component Secrets, or where every component Secret holds
+  the detector's account, keeps the legacy global behavior.
+- If any component Secret holds a different account for a vCenter, that vCenter
+  is treated as component-scoped and every available account is validated
+  separately. A vCenter with only one of the Secrets present is also
+  component-scoped; the missing account's checks report that its credentials
+  are not available.
 
 A component Secret that is present but cannot be authenticated is reported as a
 failure of the check that owns that account; it does not abort the remaining

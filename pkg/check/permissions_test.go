@@ -429,7 +429,7 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 		{
 			name:           "machine management account missing VM placement",
 			machineMissing: &permissionCluster,
-			expectErr:      "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: Resource.AssignVMToPool",
+			expectErr:      "machineManagement account on vCenter dc0: missing privileges for compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
 		},
 		{
 			name:           "storage account missing datastore privileges",
@@ -464,7 +464,8 @@ func TestComponentScopedPermissionValidate(t *testing.T) {
 }
 
 // TestComponentScopedNodePermissions validates that the node-level placement
-// checks use the machine management account.
+// checks use the machine management account, including when a privilege is
+// missing, for both the compute-cluster and custom-resource-pool paths.
 func TestComponentScopedNodePermissions(t *testing.T) {
 	ctx := context.TODO()
 	mockCtrl := gomock.NewController(t)
@@ -483,24 +484,62 @@ func TestComponentScopedNodePermissions(t *testing.T) {
 	vCenter := simctx.VCenters["dc0"]
 	finder := find.NewFinder(vCenter.VMClient)
 	machineManagementUser := vCenter.Username + "-machine"
-
-	machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], nil, nil)
-	if err != nil {
-		t.Fatalf("failed to build auth manager: %v", err)
-	}
-	vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
-		AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
-	}
 	vCenter.CredentialMode = CredentialModeComponentScoped
 
-	// A custom resource pool triggers the resource pool check instead of the
-	// compute cluster check.
 	resourcePoolPath := simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath
-	simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = ""
-	assert.NoError(t, vmLevelPrivilegeCheck(simctx))
 
-	simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = resourcePoolPath
-	assert.NoError(t, vmLevelPrivilegeCheck(simctx))
+	tests := []struct {
+		name               string
+		customResourcePool bool
+		override           *permissionGroup
+		expectErr          string
+	}{
+		{
+			name: "default resource pool, valid",
+		},
+		{
+			name:     "default resource pool, missing compute cluster privilege",
+			override: &permissionCluster,
+			// The cluster group ends with VirtualMachine.Config.AddNewDisk.
+			expectErr: "machineManagement account on vCenter dc0: missing privileges for compute cluster .*: VirtualMachine.Config.AddNewDisk",
+		},
+		{
+			name:               "custom resource pool, valid",
+			customResourcePool: true,
+		},
+		{
+			name:               "custom resource pool, missing resource pool privilege",
+			customResourcePool: true,
+			override:           &permissionResourcePool,
+			// The resource pool group ends with VirtualMachine.Config.AddNewDisk.
+			expectErr: "machineManagement account on vCenter dc0: missing privileges for resource pool .*: VirtualMachine.Config.AddNewDisk",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], test.override, nil)
+			if err != nil {
+				t.Fatalf("failed to build auth manager: %v", err)
+			}
+			vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+				AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
+			}
+
+			if test.customResourcePool {
+				simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = resourcePoolPath
+			} else {
+				simctx.VMConfig.LegacyConfig.Workspace.ResourcePoolPath = ""
+			}
+
+			err = vmLevelPrivilegeCheck(simctx)
+			if test.expectErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.Regexp(t, test.expectErr, err)
+			}
+		})
+	}
 }
 
 // TestComponentScopedDatastorePermissions validates that the datastore checks

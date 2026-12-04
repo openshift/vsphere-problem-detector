@@ -96,6 +96,9 @@ func (v *vSphereChecker) runChecks(ctx context.Context, clusterInfo *util.Cluste
 		if err != nil {
 			return resultCollector, fmt.Errorf("unable to run checks: %v", err)
 		}
+		if user == nil {
+			return resultCollector, fmt.Errorf("unable to run checks: empty user session for vCenter %s", vc.VCenterName)
+		}
 
 		authMgrs[vc.VCenterName] = object.NewAuthorizationManager(vc.VMClient)
 		userNames[vc.VCenterName] = user.UserName
@@ -158,7 +161,9 @@ func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.Check
 			return
 		}
 		for _, client := range openedClients {
-			if err := client.Logout(ctx); err != nil {
+			// Use a fresh context: ctx may be the reason connect() failed
+			// (cancelled/timed out), which would also fail the logout.
+			if err := client.Logout(context.Background()); err != nil {
 				log.Logf("Failed to logout session during failed connect: %v", err)
 			}
 		}
@@ -177,21 +182,26 @@ func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.Check
 		}
 
 		vcCredentials := &vcenterCredentials{
-			username:   ownUsername,
-			password:   ownPassword,
-			components: make(map[check.ComponentAccount]componentCredential),
+			username:        ownUsername,
+			password:        ownPassword,
+			components:      make(map[check.ComponentAccount]componentCredential),
+			componentErrors: make(map[check.ComponentAccount]error),
 		}
 		for _, ref := range componentCredentialRefs {
 			username, password, found, err := c.getComponentCredentials(ref, vCenter.VCenterIP)
 			if err != nil {
-				return nil, fmt.Errorf("failed to get %s credentials to %s: %v", ref.account, vCenter.VCenterIP, err)
+				// The Secret exists but is malformed. Record the error so the
+				// owning account's check reports it instead of silently
+				// falling back to global validation.
+				vcCredentials.componentErrors[ref.account] = err
+				continue
 			}
 			if !found {
 				continue
 			}
 			vcCredentials.components[ref.account] = componentCredential{username: username, password: password}
 		}
-		vcCredentials.componentScoped = isComponentScoped(ownUsername, vcCredentials.components)
+		vcCredentials.componentScoped = isComponentScoped(ownUsername, vcCredentials.components) || len(vcCredentials.componentErrors) > 0
 		credentialsByServer[vCenter.VCenterIP] = vcCredentials
 	}
 
@@ -273,6 +283,7 @@ type vcenterCredentials struct {
 	username        string
 	password        string
 	components      map[check.ComponentAccount]componentCredential
+	componentErrors map[check.ComponentAccount]error
 	componentScoped bool
 }
 
@@ -320,6 +331,15 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 			}
 			continue
 		}
+		if user == nil {
+			if logoutErr := client.Logout(ctx); logoutErr != nil {
+				log.Logf("Failed to logout %s account after empty user session: %v", account, logoutErr)
+			}
+			accounts[account] = &check.ComponentAccountCredentials{
+				Err: fmt.Errorf("failed to get %s user session: empty session", account),
+			}
+			continue
+		}
 
 		klog.V(2).Infof("Connected to %s as %s for %s account", vCenter.VCenterIP, user.UserName, account)
 		accounts[account] = &check.ComponentAccountCredentials{
@@ -327,6 +347,9 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 			AuthManager:   object.NewAuthorizationManager(client.Client),
 			GovmomiClient: client,
 		}
+	}
+	for account, err := range vcCredentials.componentErrors {
+		accounts[account] = &check.ComponentAccountCredentials{Err: err}
 	}
 	return accounts
 }
@@ -340,8 +363,12 @@ func (c *vSphereChecker) getCredentials(vCenterAddress string) (string, string, 
 }
 
 // getComponentCredentials returns the account of a component from its Secret.
-// A missing Secret or a missing vCenter key is not an error: pre-TP clusters
-// do not deliver component Secrets and fall back to global behavior.
+// A missing Secret is not an error: pre-TP clusters do not deliver component
+// Secrets and fall back to global behavior. A Secret that exists but lacks the
+// vCenter key or has empty values is reported to the caller:
+//   - missing key: err is set so the owning account's checks report it,
+//   - empty username/password: treated as not present, so a placeholder Secret
+//     does not flip the vCenter to component-scoped validation.
 func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCenterAddress string) (string, string, bool, error) {
 	var lister corelister.SecretLister
 	switch ref.account {
@@ -366,7 +393,12 @@ func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCe
 
 	username, password, err := credentialsFromSecret(secret, vCenterAddress)
 	if err != nil {
-		klog.V(2).Infof("Ignoring %s credentials in %s/%s: %v", ref.account, ref.namespace, ref.secretName, err)
+		// The Secret exists but is malformed. Surface the namespace and Secret
+		// name so the account's check can report a useful error.
+		return "", "", false, fmt.Errorf("secret %s/%s: %v", ref.namespace, ref.secretName, err)
+	}
+	if username == "" || password == "" {
+		klog.V(2).Infof("Ignoring empty %s credentials in %s/%s for vCenter %s", ref.account, ref.namespace, ref.secretName, vCenterAddress)
 		return "", "", false, nil
 	}
 	return username, password, true, nil
