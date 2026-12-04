@@ -33,24 +33,25 @@ into every component Secret, so the usernames are equal. Component-scoped
 clusters deliver a distinct username per Secret.
 
 The mode is evaluated **per vCenter**, so an inconsistent multi-vCenter cluster
-is validated one vCenter at a time:
+is validated one vCenter at a time. A vCenter is component-scoped when at least
+one of the following is true:
 
-- A vCenter with no component Secrets, or where every component Secret holds
-  the detector's account, keeps the legacy global behavior.
-- If any component Secret holds a different account for a vCenter, that vCenter
-  is treated as component-scoped and every available account is validated
-  separately. A vCenter with only one of the Secrets present is also
-  component-scoped; the missing account's checks report that its credentials
-  are not available.
-- A Secret with the detector's username and valid non-empty values does not by
-  itself enable component-scoped mode; Secret count alone is not a trigger.
-  Component-scoped mode requires a different username or a malformed Secret.
-- A component Secret that lacks a vCenter username or password key is a mode
-  trigger even when every readable username matches the detector's account:
-  the vCenter is treated as component-scoped so the owning check reports the
-  malformed Secret, and the combined global permission checks are skipped.
-  Completely empty username and password values are different: they are treated
-  as absent and do not trigger component-scoped mode.
+- a component Secret has a username different from the detector's own, or
+- a component Secret exists but is malformed: it lacks the vCenter username or
+  password key, or only one of the two is set.
+
+Otherwise the vCenter keeps the legacy global behavior. That is the case when
+no component Secret exists, when every component Secret holds the detector's
+account with valid non-empty values, or when a component Secret is entirely
+empty (an empty username/password pair is treated as absent). The number of
+component Secrets alone is not a trigger; in particular, a single valid Secret
+that holds the detector's account does not enable component-scoped mode.
+
+When a vCenter is component-scoped, every available account is validated
+separately. An account whose Secret is absent reports that its credentials are
+not available, and the combined global permission checks are skipped. A
+malformed Secret is reported by the check that owns that account even when every
+readable username matches the detector's account.
 
 A component Secret that is present but cannot be authenticated is reported as a
 failure of the check that owns that account; it does not abort the remaining
