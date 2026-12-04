@@ -46,9 +46,13 @@ const (
 type ComponentAccount string
 
 const (
-	// AccountMachineManagement is used by the Machine API, CAPV and the Machine
-	// Config Operator to provision and manage VMs.
+	// AccountMachineManagement is used by the Machine API and CAPV to
+	// provision and manage VMs.
 	AccountMachineManagement ComponentAccount = "machineManagement"
+	// AccountMachineConfigOperator is used by the Machine Config Operator boot
+	// image controller to import and swap the vSphere templates for
+	// MachineSets.
+	AccountMachineConfigOperator ComponentAccount = "machineConfigOperator"
 	// AccountStorage is used by the vSphere CSI driver for storage operations.
 	AccountStorage ComponentAccount = "storage"
 	// AccountVSphereProblemDetector is the detector's own account. It only has
@@ -242,6 +246,50 @@ var componentPermissions = map[ComponentAccount]map[permissionGroup][]string{
 		permissionResourcePool: {
 			"Resource.AssignVMToPool",
 			"VirtualMachine.Config.AddNewDisk",
+		},
+	},
+	// The Machine Config Operator's boot image controller imports and swaps
+	// vSphere templates for Machine API MachineSets: it reads inventory, imports
+	// an OVA, sets boot options, marks the VM as a template, renames it, attaches
+	// tags and destroys the previous template.
+	AccountMachineConfigOperator: {
+		permissionVcenter: {
+			"InventoryService.Tagging.AttachTag",
+			"Sessions.ValidateSession",
+		},
+		permissionFolder: {
+			"InventoryService.Tagging.ObjectAttachable",
+			"Resource.AssignVMToPool",
+			"VApp.Import",
+			// ImportVApp defers to CreateVM_Task, which requires
+			// Config.AddNewDisk when the import creates new virtual disks.
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.Rename",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Inventory.Create",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.MarkAsTemplate",
+		},
+		permissionDatacenter: {
+			"InventoryService.Tagging.ObjectAttachable",
+			"Resource.AssignVMToPool",
+			"VApp.Import",
+			"VirtualMachine.Config.AddNewDisk",
+			"VirtualMachine.Config.Rename",
+			"VirtualMachine.Config.Settings",
+			"VirtualMachine.Inventory.Create",
+			"VirtualMachine.Inventory.Delete",
+			"VirtualMachine.Provisioning.MarkAsTemplate",
+		},
+		permissionResourcePool: {
+			"Resource.AssignVMToPool",
+			"VApp.Import",
+			"VirtualMachine.Config.AddNewDisk",
+		},
+		permissionDatastore: {
+			"Datastore.AllocateSpace",
+			"Datastore.Browse",
+			"Datastore.FileManagement",
 		},
 	},
 	// The storage account is used by the vSphere CSI driver.
@@ -489,6 +537,7 @@ func checkComponentScopedFailureDomain(ctx *CheckContext, vCenter *VCenter, fd o
 	errs = append(errs,
 		checkDetectorAccountPermissions(ctx, vCenter, fd, objects),
 		checkMachineManagementPermissions(ctx, vCenter, fd, matchingDC, objects),
+		checkMachineConfigOperatorPermissions(ctx, vCenter, fd, matchingDC, objects),
 		checkStoragePermissions(ctx, vCenter, fd, matchingDC, objects),
 	)
 
@@ -623,6 +672,52 @@ func checkMachineManagementPermissions(ctx *CheckContext, vCenter *VCenter, fd o
 
 	if objects.resourcePool != nil {
 		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, objects.resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", fd.Topology.ResourcePool)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinErrList(errs)
+}
+
+// checkMachineConfigOperatorPermissions validates the privileges used by the
+// Machine Config Operator boot image controller. The account is optional:
+// clusters installed before it got a component-scoped credential do not deliver
+// it, and there is nothing to validate in that case.
+func checkMachineConfigOperatorPermissions(ctx *CheckContext, vCenter *VCenter, fd ocpv1.VSpherePlatformFailureDomainSpec, matchingDC *object.Datacenter, objects failureDomainObjects) error {
+	if vCenter.ComponentCredentials[AccountMachineConfigOperator] == nil {
+		return nil
+	}
+	// Report an unavailable account once instead of for every object.
+	if _, _, err := accountAccess(vCenter, AccountMachineConfigOperator); err != nil {
+		return err
+	}
+
+	var errs []error
+	if objects.rootFolder != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, objects.rootFolder.Reference(), permissionVcenter, "vCenter root folder"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if fd.Topology.Folder != "" {
+		if objects.folder != nil {
+			if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, objects.folder.Reference(), permissionFolder, fmt.Sprintf("folder %s", fd.Topology.Folder)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, matchingDC.Reference(), permissionDatacenter, fmt.Sprintf("datacenter %s", fd.Topology.Datacenter)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.datastore != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, objects.datastore.Reference(), permissionDatastore, fmt.Sprintf("datastore %s", fd.Topology.Datastore)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if objects.resourcePool != nil {
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, objects.resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", fd.Topology.ResourcePool)); err != nil {
 			errs = append(errs, err)
 		}
 	}

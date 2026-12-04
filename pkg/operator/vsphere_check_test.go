@@ -249,12 +249,23 @@ func TestGetComponentCredentials(t *testing.T) {
 	checker := &vSphereChecker{
 		controller: &vSphereProblemDetectorController{
 			machineAPISecretLister: lister,
+			mcoSecretLister:        lister,
 			csiSecretLister:        lister,
 		},
 	}
 
+	refFor := func(account check.ComponentAccount) componentCredentialRef {
+		for _, ref := range componentCredentialRefs {
+			if ref.account == account {
+				return ref
+			}
+		}
+		t.Fatalf("no component credential reference for %s", account)
+		return componentCredentialRef{}
+	}
+
 	t.Run("present component secret", func(t *testing.T) {
-		username, password, found, err := checker.getComponentCredentials(componentCredentialRefs[0], "vc.example.com")
+		username, password, found, err := checker.getComponentCredentials(refFor(check.AccountMachineManagement), "vc.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -264,7 +275,7 @@ func TestGetComponentCredentials(t *testing.T) {
 	})
 
 	t.Run("missing component secret falls back", func(t *testing.T) {
-		_, _, found, err := checker.getComponentCredentials(componentCredentialRefs[1], "vc.example.com")
+		_, _, found, err := checker.getComponentCredentials(refFor(check.AccountStorage), "vc.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -274,7 +285,7 @@ func TestGetComponentCredentials(t *testing.T) {
 	})
 
 	t.Run("missing vCenter key is ignored", func(t *testing.T) {
-		_, _, found, err := checker.getComponentCredentials(componentCredentialRefs[0], "other.example.com")
+		_, _, found, err := checker.getComponentCredentials(refFor(check.AccountMachineManagement), "other.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

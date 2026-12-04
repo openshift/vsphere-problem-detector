@@ -25,6 +25,7 @@ credential Secrets:
 | --- | --- |
 | vSphere Problem Detector (the detector's own account) | `openshift-cluster-storage-operator/vsphere-cloud-credentials` |
 | `machineManagement` | `openshift-machine-api/vsphere-cloud-credentials` |
+| `machineConfigOperator` | `openshift-machine-config-operator/vsphere-cloud-credentials` |
 | `storage` | `openshift-cluster-csi-drivers/vmware-vsphere-cloud-credentials` |
 
 With global credentials the Cloud Credential Operator copies the same account
@@ -42,7 +43,9 @@ is validated one vCenter at a time:
 
 A component Secret that is present but cannot be authenticated is reported as a
 failure of the check that owns that account; it does not abort the remaining
-checks.
+checks. The `machineConfigOperator` account is optional: clusters whose
+installer did not deliver it are not reported, while a delivered account is
+validated against the Machine Config Operator boot image controller matrix.
 
 ## Which account each check validates
 
@@ -50,6 +53,7 @@ checks.
 | --- | --- |
 | `CheckAccountPermissions` (detector self-check) | `vsphereProblemDetector` |
 | `CheckAccountPermissions` (machine management topology) | `machineManagement` |
+| `CheckAccountPermissions` (Machine Config Operator topology) | `machineConfigOperator` |
 | `CheckAccountPermissions` (storage topology) | `storage` |
 | `CheckComputeClusterPermissions` (node check) | `machineManagement` |
 | `CheckResourcePoolPermissions` (node check) | `machineManagement` |

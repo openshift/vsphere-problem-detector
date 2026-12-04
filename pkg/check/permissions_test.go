@@ -716,3 +716,93 @@ func TestMixedCredentialModePerVCenter(t *testing.T) {
 
 	assert.NoError(t, CheckAccountPermissions(simctx))
 }
+
+// TestComponentScopedMachineConfigOperatorPermissions validates that the
+// Machine Config Operator account is checked when it is delivered, and that a
+// cluster without it is not reported.
+func TestComponentScopedMachineConfigOperatorPermissions(t *testing.T) {
+	ctx := context.TODO()
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	kubeClient := &testlib.FakeKubeClient{
+		Infrastructure: testlib.InfrastructureWithFailureDomain(),
+	}
+	simctx, cleanup, err := SetupSimulator(kubeClient, testlib.DefaultModel)
+	if err != nil {
+		t.Fatalf("setupSimulator failed: %s", err)
+	}
+	defer cleanup()
+
+	vCenter := simctx.VCenters["dc0"]
+	finder := find.NewFinder(vCenter.VMClient)
+
+	machineManagementUser := vCenter.Username + "-machine"
+	mcoUser := vCenter.Username + "-mco"
+	storageUser := vCenter.Username + "-storage"
+
+	detectorAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, vCenter.Username, componentPermissions[AccountVSphereProblemDetector], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build detector auth manager: %v", err)
+	}
+	machineAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, machineManagementUser, componentPermissions[AccountMachineManagement], nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build machine auth manager: %v", err)
+	}
+	storageAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, storageUser, storageMatrixForDatacenterFolders(), nil, nil)
+	if err != nil {
+		t.Fatalf("failed to build storage auth manager: %v", err)
+	}
+
+	vCenter.AuthManager = detectorAuth
+	vCenter.CredentialMode = CredentialModeComponentScoped
+	vCenter.ComponentCredentials = map[ComponentAccount]*ComponentAccountCredentials{
+		AccountMachineManagement: {Username: machineManagementUser, AuthManager: machineAuth},
+		AccountStorage:           {Username: storageUser, AuthManager: storageAuth},
+	}
+
+	t.Run("account not delivered is not reported", func(t *testing.T) {
+		delete(vCenter.ComponentCredentials, AccountMachineConfigOperator)
+		assert.NoError(t, CheckAccountPermissions(simctx))
+	})
+
+	tests := []struct {
+		name      string
+		override  *permissionGroup
+		expectErr string
+	}{
+		{
+			name: "account delivered and correctly scoped",
+		},
+		{
+			name:      "missing datastore privileges",
+			override:  &permissionDatastore,
+			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for datastore LocalDS_0: Datastore.FileManagement",
+		},
+		{
+			name:      "missing datacenter privileges",
+			override:  &permissionDatacenter,
+			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Provisioning.MarkAsTemplate",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mcoAuth, err := buildAuthManagerClientForMatrix(ctx, mockCtrl, finder, mcoUser, componentPermissions[AccountMachineConfigOperator], test.override, nil)
+			if err != nil {
+				t.Fatalf("failed to build MCO auth manager: %v", err)
+			}
+			vCenter.ComponentCredentials[AccountMachineConfigOperator] = &ComponentAccountCredentials{
+				Username:    mcoUser,
+				AuthManager: mcoAuth,
+			}
+
+			err = CheckAccountPermissions(simctx)
+			if test.expectErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.Regexp(t, test.expectErr, err)
+			}
+		})
+	}
+}

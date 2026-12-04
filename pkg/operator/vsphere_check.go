@@ -49,6 +49,7 @@ type componentCredentialRef struct {
 // always read from its own Secret.
 var componentCredentialRefs = []componentCredentialRef{
 	{check.AccountMachineManagement, machineAPINamespace, machineAPICredentialsSecretName},
+	{check.AccountMachineConfigOperator, machineConfigOperatorNamespace, machineConfigOperatorSecretName},
 	{check.AccountStorage, csiNamespace, csiCredentialsSecretName},
 }
 
@@ -346,6 +347,8 @@ func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCe
 	switch ref.account {
 	case check.AccountMachineManagement:
 		lister = c.controller.machineAPISecretLister
+	case check.AccountMachineConfigOperator:
+		lister = c.controller.mcoSecretLister
 	case check.AccountStorage:
 		lister = c.controller.csiSecretLister
 	default:

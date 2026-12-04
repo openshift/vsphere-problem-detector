@@ -38,6 +38,7 @@ type vSphereProblemDetectorController struct {
 	infraLister            infralister.InfrastructureLister
 	secretLister           corelister.SecretLister
 	machineAPISecretLister corelister.SecretLister
+	mcoSecretLister        corelister.SecretLister
 	csiSecretLister        corelister.SecretLister
 	nodeLister             corelister.NodeLister
 	pvLister               corelister.PersistentVolumeLister
@@ -80,6 +81,8 @@ const (
 	// account against the privileges of the component it belongs to.
 	machineAPINamespace             = "openshift-machine-api"
 	machineAPICredentialsSecretName = "vsphere-cloud-credentials"
+	machineConfigOperatorNamespace  = "openshift-machine-config-operator"
+	machineConfigOperatorSecretName = "vsphere-cloud-credentials"
 	csiNamespace                    = "openshift-cluster-csi-drivers"
 	csiCredentialsSecretName        = "vmware-vsphere-cloud-credentials"
 	vSphereCSIDdriver               = "csi.vsphere.vmware.com"
@@ -116,6 +119,7 @@ func NewVSphereProblemDetectorController(
 
 	secretInformer := namespacedInformer.InformersFor(operatorNamespace).Core().V1().Secrets()
 	machineAPISecretInformer := namespacedInformer.InformersFor(machineAPINamespace).Core().V1().Secrets()
+	mcoSecretInformer := namespacedInformer.InformersFor(machineConfigOperatorNamespace).Core().V1().Secrets()
 	csiSecretInformer := namespacedInformer.InformersFor(csiNamespace).Core().V1().Secrets()
 	cloudConfigMapInformer := namespacedInformer.InformersFor(util.CloudConfigNamespace).Core().V1().ConfigMaps()
 	nodeInformer := namespacedInformer.InformersFor("").Core().V1().Nodes()
@@ -129,6 +133,7 @@ func NewVSphereProblemDetectorController(
 		kubeClient:             kubeClient,
 		secretLister:           secretInformer.Lister(),
 		machineAPISecretLister: machineAPISecretInformer.Lister(),
+		mcoSecretLister:        mcoSecretInformer.Lister(),
 		csiSecretLister:        csiSecretInformer.Lister(),
 		nodeLister:             nodeInformer.Lister(),
 		pvLister:               pvInformer.Lister(),
@@ -150,6 +155,7 @@ func NewVSphereProblemDetectorController(
 		configInformer.Informer(),
 		secretInformer.Informer(),
 		machineAPISecretInformer.Informer(),
+		mcoSecretInformer.Informer(),
 		csiSecretInformer.Informer(),
 		nodeInformer.Informer(),
 		pvInformer.Informer(),
