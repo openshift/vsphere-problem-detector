@@ -2,6 +2,7 @@ package check
 
 import (
 	"fmt"
+	"sort"
 
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -146,8 +147,15 @@ func CheckHostGroups(ctx *CheckContext) error {
 			}
 
 			if len(unmatchedReferenceMap) > 0 {
+				// Sort the host IDs so the reported errors (and tests) are
+				// deterministic; map iteration order is random.
+				var unmatchedHosts []string
 				for _, host := range unmatchedReferenceMap {
-					errs = append(errs, fmt.Errorf("host %s in host group %s does not have an openshift-zone tag with value %s", host.Reference().Value, fd.ZoneAffinity.HostGroup.HostGroup, fd.Zone))
+					unmatchedHosts = append(unmatchedHosts, host.Reference().Value)
+				}
+				sort.Strings(unmatchedHosts)
+				for _, host := range unmatchedHosts {
+					errs = append(errs, fmt.Errorf("host %s in host group %s does not have an openshift-zone tag with value %s", host, fd.ZoneAffinity.HostGroup.HostGroup, fd.Zone))
 				}
 			}
 

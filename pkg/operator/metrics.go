@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	checkNameLabel = "check"
-	nodeNameLabel  = "node"
-	reasonLabel    = "reason"
+	checkNameLabel        = "check"
+	nodeNameLabel         = "node"
+	reasonLabel           = "reason"
+	componentAccountLabel = "component"
 )
 
 // This file contains operator metrics, especially status of each check.
@@ -60,6 +61,15 @@ var (
 		[]string{reasonLabel},
 	)
 
+	componentCredentialErrorMetric = metrics.NewGaugeVec(
+		&metrics.GaugeOpts{
+			Name:           "vsphere_component_credential_errors",
+			Help:           "Indicates component vCenter credentials that could not be used. Value 1 means the credential failed to parse, authenticate or resolve.",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{componentAccountLabel, reasonLabel},
+	)
+
 	alertsDisabledMetric = metrics.NewGauge(
 		&metrics.GaugeOpts{
 			Name:           "vsphere_problem_detector_disabled_alerts",
@@ -75,5 +85,6 @@ func init() {
 	legacyregistry.MustRegister(nodeCheckTotalMetric)
 	legacyregistry.MustRegister(nodeCheckErrrorMetric)
 	legacyregistry.MustRegister(syncErrrorMetric)
+	legacyregistry.MustRegister(componentCredentialErrorMetric)
 	legacyregistry.MustRegister(alertsDisabledMetric)
 }
