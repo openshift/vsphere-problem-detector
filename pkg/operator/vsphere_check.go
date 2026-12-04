@@ -156,15 +156,26 @@ func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.Check
 	// Clean up every session opened so far if connect fails part-way. On
 	// success the caller (runChecks) owns the logout.
 	componentCredentialErrorMetric.Reset()
+	// Initialize the series once per sync so a successful login on one vCenter
+	// cannot clear another vCenter's failure (the metric has no vCenter label).
+	for _, ref := range componentCredentialRefs {
+		for _, reason := range []string{"InvalidSecret", "InvalidCredentials", "InvalidSession"} {
+			componentCredentialErrorMetric.WithLabelValues(string(ref.account), reason).Set(0)
+		}
+	}
 	var openedClients []*govmomi.Client
 	defer func() {
 		if retErr == nil {
 			return
 		}
 		for _, client := range openedClients {
-			// Use a fresh context: ctx may be the reason connect() failed
-			// (cancelled/timed out), which would also fail the logout.
-			if err := client.Logout(context.Background()); err != nil {
+			// Use a fresh, bounded context: ctx may be the reason connect()
+			// failed (cancelled/timed out), and an unbounded context could
+			// block setup failure on a stalled vCenter.
+			logoutCtx, cancel := context.WithTimeout(context.Background(), *util.Timeout)
+			err := client.Logout(logoutCtx)
+			cancel()
+			if err != nil {
 				log.Logf("Failed to logout session during failed connect: %v", err)
 			}
 		}
@@ -346,8 +357,6 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 		}
 
 		klog.V(2).Infof("Connected to %s as %s for %s account", vCenter.VCenterIP, user.UserName, account)
-		componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidCredentials").Set(0)
-		componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidSession").Set(0)
 		accounts[account] = &check.ComponentAccountCredentials{
 			Username:      user.UserName,
 			AuthManager:   object.NewAuthorizationManager(client.Client),
@@ -371,11 +380,13 @@ func (c *vSphereChecker) getCredentials(vCenterAddress string) (string, string, 
 
 // getComponentCredentials returns the account of a component from its Secret.
 // A missing Secret is not an error: pre-TP clusters do not deliver component
-// Secrets and fall back to global behavior. A Secret that exists but lacks the
-// vCenter key or has empty values is reported to the caller:
-//   - missing key: err is set so the owning account's checks report it,
-//   - empty username/password: treated as not present, so a placeholder Secret
-//     does not flip the vCenter to component-scoped validation.
+// Secrets and fall back to global behavior. A Secret that exists but is
+// malformed is reported to the caller:
+//   - missing key or a half-filled username/password pair: err is set so the
+//     owning account's checks report it,
+//   - both username and password empty: treated as not present, so a
+//     placeholder Secret does not flip the vCenter to component-scoped
+//     validation.
 func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCenterAddress string) (string, string, bool, error) {
 	var lister corelister.SecretLister
 	switch ref.account {
@@ -404,9 +415,16 @@ func (c *vSphereChecker) getComponentCredentials(ref componentCredentialRef, vCe
 		// name so the account's check can report a useful error.
 		return "", "", false, fmt.Errorf("secret %s/%s: %v", ref.namespace, ref.secretName, err)
 	}
-	if username == "" || password == "" {
+	if username == "" && password == "" {
+		// A placeholder Secret is treated as not present so it does not flip
+		// the vCenter to component-scoped validation.
 		klog.V(2).Infof("Ignoring empty %s credentials in %s/%s for vCenter %s", ref.account, ref.namespace, ref.secretName, vCenterAddress)
 		return "", "", false, nil
+	}
+	if username == "" || password == "" {
+		// A half-filled entry is malformed; report it through the owning
+		// account instead of silently dropping it.
+		return "", "", false, fmt.Errorf("secret %s/%s: incomplete credentials for vCenter %s: username or password is empty", ref.namespace, ref.secretName, vCenterAddress)
 	}
 	return username, password, true, nil
 }

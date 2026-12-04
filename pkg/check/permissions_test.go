@@ -823,6 +823,11 @@ func TestComponentScopedMachineConfigOperatorPermissions(t *testing.T) {
 			override:  &permissionDatacenter,
 			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for datacenter DC0: VirtualMachine.Provisioning.MarkAsTemplate",
 		},
+		{
+			name:      "missing default resource pool privileges",
+			override:  &permissionResourcePool,
+			expectErr: "machineConfigOperator account on vCenter dc0: missing privileges for default resource pool of compute cluster /DC0/host/DC0_C0: VirtualMachine.Config.AddNewDisk",
+		},
 	}
 
 	for _, test := range tests {

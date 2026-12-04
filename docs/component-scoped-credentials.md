@@ -42,6 +42,15 @@ is validated one vCenter at a time:
   separately. A vCenter with only one of the Secrets present is also
   component-scoped; the missing account's checks report that its credentials
   are not available.
+- A Secret with the detector's username and valid non-empty values does not by
+  itself enable component-scoped mode; Secret count alone is not a trigger.
+  Component-scoped mode requires a different username or a malformed Secret.
+- A component Secret that lacks a vCenter username or password key is a mode
+  trigger even when every readable username matches the detector's account:
+  the vCenter is treated as component-scoped so the owning check reports the
+  malformed Secret, and the combined global permission checks are skipped.
+  Completely empty username and password values are different: they are treated
+  as absent and do not trigger component-scoped mode.
 
 A component Secret that is present but cannot be authenticated is reported as a
 failure of the check that owns that account; it does not abort the remaining

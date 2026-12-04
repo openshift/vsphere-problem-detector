@@ -325,4 +325,36 @@ func TestGetComponentCredentials(t *testing.T) {
 			t.Error("expected empty credentials to be treated as absent")
 		}
 	})
+
+	t.Run("half-filled credentials are reported", func(t *testing.T) {
+		halfSecret := &v1.Secret{}
+		halfSecret.Name = machineAPICredentialsSecretName
+		halfSecret.Namespace = machineAPINamespace
+		halfSecret.Data = map[string][]byte{
+			"half.example.com.username": []byte("half-user"),
+			"half.example.com.password": []byte(""),
+		}
+		halfIndexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+			k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+		})
+		if err := halfIndexer.Add(halfSecret); err != nil {
+			t.Fatalf("failed to add secret: %v", err)
+		}
+		halfChecker := &vSphereChecker{
+			controller: &vSphereProblemDetectorController{
+				machineAPISecretLister: corelister.NewSecretLister(halfIndexer),
+			},
+		}
+
+		_, _, found, err := halfChecker.getComponentCredentials(refFor(check.AccountMachineManagement), "half.example.com")
+		if err == nil {
+			t.Fatal("expected incomplete credentials to be reported")
+		}
+		if found {
+			t.Error("expected incomplete credentials to be reported as not found")
+		}
+		if !strings.Contains(err.Error(), "incomplete credentials") {
+			t.Errorf("expected an incomplete-credentials error, got: %v", err)
+		}
+	})
 }

@@ -772,6 +772,17 @@ func checkMachineConfigOperatorPermissions(ctx *CheckContext, vCenter *VCenter, 
 		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, objects.resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", fd.Topology.ResourcePool)); err != nil {
 			errs = append(errs, err)
 		}
+	} else if objects.cluster != nil {
+		// Without a custom pool, the boot image controller imports into the
+		// compute cluster's default resource pool. The installer does not check
+		// it (it looks for a cluster group the MCO matrix does not have), but
+		// the MCO needs the resource-pool privileges there too.
+		defaultPool, err := objects.cluster.ResourcePool(ctx.Context)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to find default resource pool for compute cluster %s on vCenter %s: %v", fd.Topology.ComputeCluster, vCenter.VCenterName, err))
+		} else if err := checkComponentPrivileges(ctx, vCenter, AccountMachineConfigOperator, defaultPool.Reference(), permissionResourcePool, fmt.Sprintf("default resource pool of compute cluster %s", fd.Topology.ComputeCluster)); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return joinErrList(errs)
 }
