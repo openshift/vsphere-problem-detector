@@ -155,6 +155,7 @@ func (c *vSphereChecker) connect(ctx context.Context) (checkContext *check.Check
 
 	// Clean up every session opened so far if connect fails part-way. On
 	// success the caller (runChecks) owns the logout.
+	componentCredentialErrorMetric.Reset()
 	var openedClients []*govmomi.Client
 	defer func() {
 		if retErr == nil {
@@ -315,6 +316,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 	for account, credentials := range vcCredentials.components {
 		client, err := newVimClient(ctx, vCenter, credentials.username, credentials.password)
 		if err != nil {
+			componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidCredentials").Set(1)
 			accounts[account] = &check.ComponentAccountCredentials{
 				Err: fmt.Errorf("failed to connect with %s credentials: %v", account, err),
 			}
@@ -323,6 +325,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 
 		user, err := session.NewManager(client.Client).UserSession(ctx)
 		if err != nil {
+			componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidSession").Set(1)
 			if logoutErr := client.Logout(ctx); logoutErr != nil {
 				log.Logf("Failed to logout %s account after user session error: %v", account, logoutErr)
 			}
@@ -332,6 +335,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 			continue
 		}
 		if user == nil {
+			componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidSession").Set(1)
 			if logoutErr := client.Logout(ctx); logoutErr != nil {
 				log.Logf("Failed to logout %s account after empty user session: %v", account, logoutErr)
 			}
@@ -342,6 +346,8 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 		}
 
 		klog.V(2).Infof("Connected to %s as %s for %s account", vCenter.VCenterIP, user.UserName, account)
+		componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidCredentials").Set(0)
+		componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidSession").Set(0)
 		accounts[account] = &check.ComponentAccountCredentials{
 			Username:      user.UserName,
 			AuthManager:   object.NewAuthorizationManager(client.Client),
@@ -349,6 +355,7 @@ func (c *vSphereChecker) connectComponentAccounts(ctx context.Context, vCenter *
 		}
 	}
 	for account, err := range vcCredentials.componentErrors {
+		componentCredentialErrorMetric.WithLabelValues(string(account), "InvalidSecret").Set(1)
 		accounts[account] = &check.ComponentAccountCredentials{Err: err}
 	}
 	return accounts
