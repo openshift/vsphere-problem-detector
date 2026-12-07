@@ -315,8 +315,9 @@ func TestSync(t *testing.T) {
 			name:                             "error in a single check",
 			mockCheckError:                   fmt.Errorf("Mock check failure"),
 			expectedAvailableConditionStatus: opv1.ConditionTrue,
-			// The error gets propagated to the Available condition message
-			expectedAvailableConditionMessage: "Mock check failure",
+			// The error gets propagated to the Available condition message,
+			// prefixed with the failing check name in the aggregate.
+			expectedAvailableConditionMessage: "FakeCheck: Mock check failure",
 		},
 		{
 			name:                             "error in runCheck",

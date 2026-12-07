@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/openshift/vsphere-problem-detector/pkg/check"
@@ -127,7 +128,9 @@ func (r *ResultCollector) Collect() ([]checkResult, error) {
 				continue
 			}
 			errs = append(errs, err)
-			allErrs = append(allErrs, err)
+			// Include the check name in the aggregate error so the
+			// "failed to run checks" log line identifies the failing check.
+			allErrs = append(allErrs, fmt.Errorf("%s: %w", name, err))
 		}
 		if len(errs) == 0 {
 			res.Error = nil

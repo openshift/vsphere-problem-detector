@@ -190,3 +190,171 @@ func setupCheckContext(kubeClient *testlib.FakeKubeClient) (*check.CheckContext,
 	}
 	return checkContext, cleanup, nil
 }
+
+func TestIsComponentScoped(t *testing.T) {
+	const own = "detector@vsphere.local"
+	tests := []struct {
+		name       string
+		components map[check.ComponentAccount]componentCredential
+		expected   bool
+	}{
+		{
+			name:       "no component secrets falls back to global",
+			components: map[check.ComponentAccount]componentCredential{},
+			expected:   false,
+		},
+		{
+			name: "same account in every secret is global",
+			components: map[check.ComponentAccount]componentCredential{
+				check.AccountMachineManagement: {username: "detector@vsphere.local"},
+				check.AccountStorage:           {username: "DETECTOR@vsphere.local"},
+			},
+			expected: false,
+		},
+		{
+			name: "a distinct account means component scoped",
+			components: map[check.ComponentAccount]componentCredential{
+				check.AccountMachineManagement: {username: "machine-management@vsphere.local"},
+				check.AccountStorage:           {username: own},
+			},
+			expected: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isComponentScoped(own, test.components); got != test.expected {
+				t.Errorf("isComponentScoped() = %t, expected %t", got, test.expected)
+			}
+		})
+	}
+}
+
+func TestGetComponentCredentials(t *testing.T) {
+	secret := &v1.Secret{}
+	secret.Name = machineAPICredentialsSecretName
+	secret.Namespace = machineAPINamespace
+	secret.Data = map[string][]byte{
+		"vc.example.com.username": []byte("machine-user"),
+		"vc.example.com.password": []byte("machine-pass"),
+	}
+
+	indexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+		k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+	})
+	if err := indexer.Add(secret); err != nil {
+		t.Fatalf("failed to add secret: %v", err)
+	}
+	lister := corelister.NewSecretLister(indexer)
+
+	checker := &vSphereChecker{
+		controller: &vSphereProblemDetectorController{
+			machineAPISecretLister: lister,
+			mcoSecretLister:        lister,
+			csiSecretLister:        lister,
+		},
+	}
+
+	refFor := func(account check.ComponentAccount) componentCredentialRef {
+		for _, ref := range componentCredentialRefs {
+			if ref.account == account {
+				return ref
+			}
+		}
+		t.Fatalf("no component credential reference for %s", account)
+		return componentCredentialRef{}
+	}
+
+	t.Run("present component secret", func(t *testing.T) {
+		username, password, found, err := checker.getComponentCredentials(refFor(check.AccountMachineManagement), "vc.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !found || username != "machine-user" || password != "machine-pass" {
+			t.Errorf("got (%q, %q, %t), expected (machine-user, machine-pass, true)", username, password, found)
+		}
+	})
+
+	t.Run("missing component secret falls back", func(t *testing.T) {
+		_, _, found, err := checker.getComponentCredentials(refFor(check.AccountStorage), "vc.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if found {
+			t.Error("expected missing CSI secret to be reported as not found")
+		}
+	})
+
+	t.Run("missing vCenter key is reported", func(t *testing.T) {
+		_, _, found, err := checker.getComponentCredentials(refFor(check.AccountMachineManagement), "other.example.com")
+		if err == nil {
+			t.Fatal("expected the missing vCenter key to be reported")
+		}
+		if found {
+			t.Error("expected missing vCenter key to be reported as not found")
+		}
+		if !strings.Contains(err.Error(), "other.example.com.username") {
+			t.Errorf("expected error to name the missing key, got: %v", err)
+		}
+	})
+
+	t.Run("empty credentials are treated as absent", func(t *testing.T) {
+		emptySecret := &v1.Secret{}
+		emptySecret.Name = machineAPICredentialsSecretName
+		emptySecret.Namespace = machineAPINamespace
+		emptySecret.Data = map[string][]byte{
+			"empty.example.com.username": []byte(""),
+			"empty.example.com.password": []byte(""),
+		}
+		emptyIndexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+			k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+		})
+		if err := emptyIndexer.Add(emptySecret); err != nil {
+			t.Fatalf("failed to add secret: %v", err)
+		}
+		emptyChecker := &vSphereChecker{
+			controller: &vSphereProblemDetectorController{
+				machineAPISecretLister: corelister.NewSecretLister(emptyIndexer),
+			},
+		}
+
+		_, _, found, err := emptyChecker.getComponentCredentials(refFor(check.AccountMachineManagement), "empty.example.com")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if found {
+			t.Error("expected empty credentials to be treated as absent")
+		}
+	})
+
+	t.Run("half-filled credentials are reported", func(t *testing.T) {
+		halfSecret := &v1.Secret{}
+		halfSecret.Name = machineAPICredentialsSecretName
+		halfSecret.Namespace = machineAPINamespace
+		halfSecret.Data = map[string][]byte{
+			"half.example.com.username": []byte("half-user"),
+			"half.example.com.password": []byte(""),
+		}
+		halfIndexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{
+			k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc,
+		})
+		if err := halfIndexer.Add(halfSecret); err != nil {
+			t.Fatalf("failed to add secret: %v", err)
+		}
+		halfChecker := &vSphereChecker{
+			controller: &vSphereProblemDetectorController{
+				machineAPISecretLister: corelister.NewSecretLister(halfIndexer),
+			},
+		}
+
+		_, _, found, err := halfChecker.getComponentCredentials(refFor(check.AccountMachineManagement), "half.example.com")
+		if err == nil {
+			t.Fatal("expected incomplete credentials to be reported")
+		}
+		if found {
+			t.Error("expected incomplete credentials to be reported as not found")
+		}
+		if !strings.Contains(err.Error(), "incomplete credentials") {
+			t.Errorf("expected an incomplete-credentials error, got: %v", err)
+		}
+	})
+}

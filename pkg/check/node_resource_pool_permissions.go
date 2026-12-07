@@ -38,7 +38,15 @@ func (c *CheckResourcePoolPermissions) checkResourcePoolPrivileges(ctx *CheckCon
 	}
 	c.resourcePools[resourcePoolPath] = resourcePool
 
-	if err := comparePrivileges(ctx.Context, vCenter.Username, resourcePool.Reference(), vCenter.AuthManager, permissions[permissionCluster]); err != nil {
+	if vCenter.componentScoped() {
+		// VM placement is owned by the machine management account.
+		if err := checkComponentPrivileges(ctx, vCenter, AccountMachineManagement, resourcePool.Reference(), permissionResourcePool, fmt.Sprintf("resource pool %s", resourcePoolPath)); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	if err := comparePrivileges(ctx.Context, vCenter.Username, resourcePool.Reference(), vCenter.AuthManager, permissions[permissionResourcePool]); err != nil {
 		return fmt.Errorf("missing privileges for resource pool %s: %s", resourcePoolPath, err.Error())
 	}
 
